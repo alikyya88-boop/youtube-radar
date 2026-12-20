@@ -20,47 +20,56 @@ GMAIL_RECEIVER = os.environ.get("GMAIL_RECEIVER", "").strip()
 
 DB_PATH = "radar.db"
 REPORTS_DIR = "reports"
-MIN_LONGFORM_SEC = 480  # 8 dakika
 
-# Katı küçük kanal + son 30 gün ivme kriterleri
-MAX_SUBSCRIBERS = 10_000
+# Temel kriterler
+MAX_SUBSCRIBERS = 20_000
+MIN_LONGFORM_SEC = 480  # 8 dakika
 RECENT_DAYS = 30
-MIN_RECENT_HITS = 2
-MIN_RECENT_VIDEO_VIEWS = 5_000
-SEARCH_PUBLISHED_AFTER_DAYS = 120
+SEARCH_WINDOW_DAYS = 90
+
+# Tutarlilik (tek videoda patlama degil, oturmus format)
+MIN_RECENT_LONG_VIDEOS = 2          # Son 30 gunde en az 2 uzun (8dk+) video
+MIN_MEDIAN_RECENT_VIEWS = 2_000     # Son 30 gundeki uzun videolarin medyan izlenmesi
+MIN_SECOND_BEST_VIEWS = 1_500       # En iyi 2. uzun videonun tabani (tek hit eleme)
+MAX_CHANNEL_CHECKS_PER_SCOPE = 30   # Kota korumasi
 
 CHANNEL_BLOCKLIST = {
     "netflix", "pbs", "frontline", "nova", "ted-ed", "kurzgesagt",
     "veritasium", "vsauce", "oversimplified", "bbc", "cnn", "national geographic",
+    "vox", "vice", "history", " CNBC", " Bloomberg",
 }
 
 SCOPES = {
-    "faceless_doc_MICRO": {
+    "faceless_doc_CONSISTENT": {
         "regionCode": "US",
         "relevanceLanguage": "en",
+        "order": "relevance",
         "queries": [
             "dark history documentary explained",
-            "why nobody talks about this mystery",
-            "animated history story",
+            "case study mystery explained",
+            "animated documentary full",
+            "iceberg explained",
         ],
-        "max_results_per_query": 20,
+        "max_results_per_query": 25,
     },
-    "faceless_science_MICRO": {
+    "faceless_science_CONSISTENT": {
         "regionCode": "US",
         "relevanceLanguage": "en",
+        "order": "relevance",
         "queries": [
-            "what happens if you visual simulation",
-            "space explained 3d animation",
+            "3d simulation explained",
             "physics paradox explained",
+            "space visualization documentary",
+            "how it works 3d animation",
         ],
-        "max_results_per_query": 20,
+        "max_results_per_query": 25,
     },
 }
 
 FACELESS_POSITIVE = (
     "explained", "animated", "animation", "3d", "simulation",
-    "history", "mystery", "psychology", "facts", "documentary",
-    "visualized", "case file", "unsolved",
+    "history", "mystery", "psychology", "documentary",
+    "visualized", "case study", "case file", "unsolved", "iceberg",
 )
 
 FACELESS_NEGATIVE = (
@@ -80,23 +89,21 @@ STOPWORDS = {
 def init_db(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
-        CREATE TABLE IF NOT EXISTS video_snapshots (
+        CREATE TABLE IF NOT EXISTS channel_snapshots (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             run_date TEXT NOT NULL,
             scope_key TEXT NOT NULL,
-            video_id TEXT NOT NULL,
             channel_id TEXT NOT NULL,
             channel_title TEXT NOT NULL,
             subscribers INTEGER NOT NULL,
-            recent_30d_hits INTEGER NOT NULL,
-            title TEXT NOT NULL,
+            recent_30d_long_count INTEGER NOT NULL,
+            median_30d_views REAL NOT NULL,
+            second_best_30d_views INTEGER NOT NULL,
+            max_30d_views INTEGER NOT NULL,
+            consistency_score REAL NOT NULL,
             pattern TEXT NOT NULL,
-            published_at TEXT NOT NULL,
-            duration_sec INTEGER NOT NULL,
-            views INTEGER NOT NULL,
-            vpd REAL NOT NULL,
-            views_per_sub REAL NOT NULL,
-            url TEXT NOT NULL
+            sample_title TEXT NOT NULL,
+            sample_url TEXT NOT NULL
         )
         """
     )
@@ -116,6 +123,17 @@ def parse_iso8601_duration(duration: str) -> int:
         + int(match.group(3) or 0) * 60
         + int(match.group(4) or 0)
     )
+
+
+def median_val(values: list[int]) -> float:
+    if not values:
+        return 0.0
+    s = sorted(values)
+    n = len(s)
+    mid = n // 2
+    if n % 2 == 1:
+        return float(s[mid])
+    return (s[mid - 1] + s[mid]) / 2.0
 
 
 def extract_pattern(title: str) -> str:
@@ -139,8 +157,8 @@ def is_faceless_candidate(title: str, description: str = "") -> bool:
 
 
 def is_blocked_channel(channel_title: str) -> bool:
-    low = (channel_title or "").lower()
-    return any(b in low for b in CHANNEL_BLOCKLIST)
+    low = (channel_title or "").lower().strip()
+    return any(b.strip() in low for b in CHANNEL_BLOCKLIST)
 
 
 def yt_get_json(endpoint: str, params: dict) -> dict:
@@ -150,10 +168,11 @@ def yt_get_json(endpoint: str, params: dict) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def search_videos(
+def search_candidate_channels(
     query: str,
     region_code: str,
     relevance_lang: str,
+    order: str,
     max_results: int,
     published_after_iso: str,
 ) -> list[str]:
@@ -164,18 +183,21 @@ def search_videos(
             "part": "snippet",
             "q": query,
             "type": "video",
-            "order": "date",
+            "videoDuration": "medium",  # 4-20 dk araligini de kacirmamak icin
+            "order": order,
             "publishedAfter": published_after_iso,
             "regionCode": region_code,
             "relevanceLanguage": relevance_lang,
             "maxResults": max_results,
         },
     )
-    return [
-        item["id"]["videoId"]
-        for item in data.get("items", [])
-        if item.get("id", {}).get("videoId")
-    ]
+    cids = []
+    for item in data.get("items", []):
+        cid = item.get("snippet", {}).get("channelId")
+        ctitle = item.get("snippet", {}).get("channelTitle", "")
+        if cid and not is_blocked_channel(ctitle):
+            cids.append(cid)
+    return cids
 
 
 def fetch_channel_profiles(channel_ids: list[str]) -> dict[str, dict]:
@@ -187,12 +209,15 @@ def fetch_channel_profiles(channel_ids: list[str]) -> dict[str, dict]:
             "channels",
             {
                 "key": YOUTUBE_API_KEY,
-                "part": "statistics,contentDetails",
+                "part": "snippet,statistics,contentDetails",
                 "id": ",".join(chunk),
             },
         )
         for item in data.get("items", []):
             cid = item.get("id", "")
+            title = item.get("snippet", {}).get("title", "")
+            if is_blocked_channel(title):
+                continue
             stats = item.get("statistics", {})
             hidden = bool(stats.get("hiddenSubscriberCount", False))
             subs = -1 if hidden else int(stats.get("subscriberCount", 0) or 0)
@@ -201,26 +226,33 @@ def fetch_channel_profiles(channel_ids: list[str]) -> dict[str, dict]:
                 .get("relatedPlaylists", {})
                 .get("uploads", "")
             )
-            profiles[cid] = {"subscribers": subs, "uploads_playlist": uploads_id}
+            profiles[cid] = {
+                "title": title,
+                "subscribers": subs,
+                "uploads_playlist": uploads_id,
+            }
     return profiles
 
 
-def count_recent_30d_hits(uploads_playlist_id: str, cutoff_utc: dt.datetime) -> tuple[int, int]:
-    """Son 30 günde yayınlanan ve 5000+ izlenen video sayısını ve max izlenmeyi döndürür."""
+def evaluate_30d_longform_consistency(
+    uploads_playlist_id: str,
+    subscribers: int,
+    cutoff_utc: dt.datetime,
+) -> dict | None:
     if not uploads_playlist_id:
-        return 0, 0
+        return None
 
-    data = yt_get_json(
+    pl_data = yt_get_json(
         "playlistItems",
         {
             "key": YOUTUBE_API_KEY,
             "part": "contentDetails",
             "playlistId": uploads_playlist_id,
-            "maxResults": 25,
+            "maxResults": 20,
         },
     )
-    recent_video_ids = []
-    for item in data.get("items", []):
+    recent_ids = []
+    for item in pl_data.get("items", []):
         cd = item.get("contentDetails", {})
         vid = cd.get("videoId")
         pub_raw = cd.get("videoPublishedAt", "")
@@ -231,42 +263,15 @@ def count_recent_30d_hits(uploads_playlist_id: str, cutoff_utc: dt.datetime) -> 
         except Exception:
             continue
         if pub_dt >= cutoff_utc:
-            recent_video_ids.append(vid)
+            recent_ids.append(vid)
 
-    if len(recent_video_ids) < MIN_RECENT_HITS:
-        return len(recent_video_ids), 0
+    if len(recent_ids) < MIN_RECENT_LONG_VIDEOS:
+        return None
 
-    hits = 0
-    max_views = 0
-    for i in range(0, len(recent_video_ids), 50):
-        chunk = recent_video_ids[i:i + 50]
-        vdata = yt_get_json(
-            "videos",
-            {
-                "key": YOUTUBE_API_KEY,
-                "part": "statistics",
-                "id": ",".join(chunk),
-            },
-        )
-        for item in vdata.get("items", []):
-            views = int(item.get("statistics", {}).get("viewCount", 0) or 0)
-            if views > max_views:
-                max_views = views
-            if views > MIN_RECENT_VIDEO_VIEWS:
-                hits += 1
-
-    return hits, max_views
-
-
-def fetch_video_details(video_ids: list[str], now: dt.datetime) -> list[dict]:
-    if not video_ids:
-        return []
-    raw_videos = []
-    channel_ids = []
-
-    for i in range(0, len(video_ids), 50):
-        chunk = video_ids[i:i + 50]
-        data = yt_get_json(
+    long_videos = []
+    for i in range(0, len(recent_ids), 50):
+        chunk = recent_ids[i:i + 50]
+        v_data = yt_get_json(
             "videos",
             {
                 "key": YOUTUBE_API_KEY,
@@ -274,162 +279,105 @@ def fetch_video_details(video_ids: list[str], now: dt.datetime) -> list[dict]:
                 "id": ",".join(chunk),
             },
         )
-        for item in data.get("items", []):
+        for item in v_data.get("items", []):
+            dur = parse_iso8601_duration(item.get("contentDetails", {}).get("duration", ""))
+            if dur < MIN_LONGFORM_SEC:
+                continue
             snippet = item.get("snippet", {})
-            stats = item.get("statistics", {})
-            content = item.get("contentDetails", {})
-
             title = snippet.get("title", "")
-            description = snippet.get("description", "")
-            channel_title = snippet.get("channelTitle", "")
-            channel_id = snippet.get("channelId", "")
-
-            if is_blocked_channel(channel_title):
+            desc = snippet.get("description", "")
+            if not is_faceless_candidate(title, desc):
                 continue
-            if not is_faceless_candidate(title, description):
-                continue
-
-            duration_sec = parse_iso8601_duration(content.get("duration", ""))
-            if duration_sec < MIN_LONGFORM_SEC:
-                continue
-
-            views = int(stats.get("viewCount", 0) or 0)
-            published_raw = snippet.get("publishedAt", "")
-            try:
-                pub_dt = dt.datetime.fromisoformat(published_raw.replace("Z", "+00:00"))
-                age_days = max((now - pub_dt).total_seconds() / 86400.0, 1.0)
-            except Exception:
-                age_days = 30.0
-
-            vpd = views / age_days
-            vid = item.get("id", "")
-            channel_ids.append(channel_id)
-            raw_videos.append(
+            views = int(item.get("statistics", {}).get("viewCount", 0) or 0)
+            long_videos.append(
                 {
-                    "video_id": vid,
-                    "channel_id": channel_id,
-                    "channel_title": channel_title,
+                    "video_id": item.get("id", ""),
                     "title": title,
-                    "pattern": extract_pattern(title),
-                    "published_at": published_raw,
-                    "duration_sec": duration_sec,
                     "views": views,
-                    "vpd": vpd,
-                    "url": f"https://www.youtube.com/watch?v={vid}",
+                    "url": f"https://www.youtube.com/watch?v={item.get('id', '')}",
                 }
             )
 
-    profiles = fetch_channel_profiles(channel_ids)
-    cutoff_30d = now - dt.timedelta(days=RECENT_DAYS)
-    momentum_cache: dict[str, tuple[int, int]] = {}
-    results = []
+    if len(long_videos) < MIN_RECENT_LONG_VIDEOS:
+        return None
 
-    for v in raw_videos:
-        cid = v["channel_id"]
-        prof = profiles.get(cid)
-        if not prof:
-            continue
-        subs = prof["subscribers"]
-        if subs < 0 or subs > MAX_SUBSCRIBERS:
-            continue
+    long_videos.sort(key=lambda x: x["views"], reverse=True)
+    views_list = [x["views"] for x in long_videos]
+    med_views = median_val(views_list)
+    second_best = views_list[1]
+    max_views = views_list[0]
 
-        if cid not in momentum_cache:
-            momentum_cache[cid] = count_recent_30d_hits(prof["uploads_playlist"], cutoff_30d)
-        hits_30d, max_30d_views = momentum_cache[cid]
-        if hits_30d < MIN_RECENT_HITS:
-            continue
+    if med_views < MIN_MEDIAN_RECENT_VIEWS or second_best < MIN_SECOND_BEST_VIEWS:
+        return None
 
-        vps = v["views"] / max(subs, 1)
-        v["subscribers"] = subs
-        v["recent_30d_hits"] = hits_30d
-        v["recent_30d_max_views"] = max_30d_views
-        v["views_per_sub"] = round(vps, 2)
-        results.append(v)
+    # Tek videoda patlama cezasi: medyan ve 2. en iyi video agirlikli tutarlilik
+    ratio_to_sub = med_views / max(subscribers, 1)
+    balance = second_best / max(max_views, 1)
+    consistency_score = round(ratio_to_sub * (0.5 + balance) * len(long_videos), 2)
 
-    return results
-
-
-def aggregate_breakouts(videos: list[dict]) -> list[dict]:
-    grouped: dict[str, list[dict]] = defaultdict(list)
-    for v in videos:
-        grouped[v["pattern"]].append(v)
-
-    rows = []
-    for pattern, items in grouped.items():
-        top = max(items, key=lambda x: (x["recent_30d_hits"], x["views_per_sub"], x["vpd"]))
-        channels = Counter(x["channel_id"] for x in items if x["channel_id"])
-        rows.append(
-            {
-                "pattern": pattern,
-                "video_count": len(items),
-                "unique_channels": len(channels),
-                "top_subscribers": top["subscribers"],
-                "recent_30d_hits": top["recent_30d_hits"],
-                "top_views_per_sub": top["views_per_sub"],
-                "top_vpd": round(top["vpd"], 1),
-                "sample_channel": top["channel_title"],
-                "sample_title": top["title"],
-                "sample_url": top["url"],
-            }
-        )
-
-    rows.sort(
-        key=lambda r: (r["recent_30d_hits"], r["top_views_per_sub"], r["top_vpd"]),
-        reverse=True,
-    )
-    return rows
+    top_video = long_videos[0]
+    return {
+        "recent_30d_long_count": len(long_videos),
+        "median_30d_views": round(med_views, 1),
+        "second_best_30d_views": second_best,
+        "max_30d_views": max_views,
+        "consistency_score": consistency_score,
+        "pattern": extract_pattern(top_video["title"]),
+        "sample_title": top_video["title"],
+        "sample_url": top_video["url"],
+    }
 
 
-def write_outputs(scope_key: str, rows: list[dict]) -> str:
+def write_scope_csv(scope_key: str, rows: list[dict]) -> str:
     os.makedirs(REPORTS_DIR, exist_ok=True)
-    csv_path = os.path.join(REPORTS_DIR, f"{scope_key}_formats.csv")
+    csv_path = os.path.join(REPORTS_DIR, f"{scope_key}_consistent.csv")
     fieldnames = [
-        "pattern", "video_count", "unique_channels", "top_subscribers",
-        "recent_30d_hits", "top_views_per_sub", "top_vpd",
-        "sample_channel", "sample_title", "sample_url",
+        "channel_title", "subscribers", "recent_30d_long_count",
+        "median_30d_views", "second_best_30d_views", "max_30d_views",
+        "consistency_score", "pattern", "sample_title", "sample_url",
     ]
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
-        for row in rows:
-            writer.writerow(row)
+        for r in rows:
+            writer.writerow(r)
     return csv_path
 
 
-def write_latest_json(niche_results: dict[str, list[dict]], today: str) -> str:
+def write_latest_json(results: dict[str, list[dict]], today: str) -> str:
     os.makedirs(REPORTS_DIR, exist_ok=True)
     json_path = os.path.join(REPORTS_DIR, "latest.json")
     payload = {
         "run_date": today,
-        "mode": "micro_channel_30d_momentum_8dk_plus",
+        "mode": "global_faceless_consistent_micro",
         "max_subscribers": MAX_SUBSCRIBERS,
-        "recent_days": RECENT_DAYS,
-        "min_recent_hits": MIN_RECENT_HITS,
-        "min_recent_video_views": MIN_RECENT_VIDEO_VIEWS,
-        "scopes": niche_results,
+        "min_longform_sec": MIN_LONGFORM_SEC,
+        "min_recent_long_videos": MIN_RECENT_LONG_VIDEOS,
+        "scopes": results,
     }
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
     return json_path
 
 
-def send_combined_gmail_report(niche_results: dict[str, list[dict]], csv_paths: list[str], today: str) -> None:
+def send_gmail_report(results: dict[str, list[dict]], csv_paths: list[str], today: str) -> None:
     if not (GMAIL_SENDER and GMAIL_APP_PASSWORD and GMAIL_RECEIVER):
         print("Gmail secrets eksik, e-posta atlandi.")
         return
 
     lines = [
-        f"YouTube Radar (<=10K Sub, 30gunde >=2 video >5K, 8dk+) - {today}",
+        f"YouTube Radar (Tutarli Global Faceless - <=20K Sub, 8dk+, 30g >=2 uzun) - {today}",
         "",
     ]
-    for scope_key, rows in niche_results.items():
+    for scope_key, rows in results.items():
         lines.append(f"=== {scope_key} ===")
         if not rows:
-            lines.append("Bu katı kritere uyan kanal bulunamadi.")
+            lines.append("Bu tutarlilik kriterine uyan kanal bulunamadi.")
         for idx, r in enumerate(rows[:10], 1):
             lines.append(
-                f"{idx}. [{r['pattern']}] {r['sample_channel']} ({r['top_subscribers']} sub, "
-                f"30g:>5K:{r['recent_30d_hits']}) | V/Sub:{r['top_views_per_sub']} VPD:{r['top_vpd']} | "
+                f"{idx}. {r['channel_title']} ({r['subscribers']} sub) | "
+                f"30g Uzun:{r['recent_30d_long_count']} Medyan:{r['median_30d_views']} "
+                f"2.EnIyi:{r['second_best_30d_views']} Skor:{r['consistency_score']} | "
                 f"{r['sample_title']} -> {r['sample_url']}"
             )
         lines.append("")
@@ -437,7 +385,7 @@ def send_combined_gmail_report(niche_results: dict[str, list[dict]], csv_paths: 
     msg = MIMEMultipart()
     msg["From"] = GMAIL_SENDER
     msg["To"] = GMAIL_RECEIVER
-    msg["Subject"] = f"YouTube Radar Micro Kanal Raporu ({today})"
+    msg["Subject"] = f"YouTube Radar Tutarli Faceless Raporu ({today})"
     msg.attach(MIMEText("\n".join(lines), "plain", "utf-8"))
 
     for path in csv_paths:
@@ -460,61 +408,85 @@ def main() -> None:
 
     now = dt.datetime.now(dt.timezone.utc)
     today = now.strftime("%Y-%m-%d")
-    published_after_iso = (
-        now - dt.timedelta(days=SEARCH_PUBLISHED_AFTER_DAYS)
-    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    published_after_iso = (now - dt.timedelta(days=SEARCH_WINDOW_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cutoff_30d = now - dt.timedelta(days=RECENT_DAYS)
 
     conn = sqlite3.connect(DB_PATH)
     init_db(conn)
 
-    niche_results: dict[str, list[dict]] = {}
+    results: dict[str, list[dict]] = {}
     csv_paths: list[str] = []
 
     for scope_key, cfg in SCOPES.items():
-        candidate_ids = []
-        seen_ids = set()
+        candidate_cids = []
+        seen_cids = set()
 
         for q in cfg["queries"]:
-            vids = search_videos(
+            cids = search_candidate_channels(
                 query=q,
                 region_code=cfg["regionCode"],
                 relevance_lang=cfg["relevanceLanguage"],
+                order=cfg["order"],
                 max_results=cfg["max_results_per_query"],
                 published_after_iso=published_after_iso,
             )
-            for vid in vids:
-                if vid not in seen_ids:
-                    seen_ids.add(vid)
-                    candidate_ids.append(vid)
+            for cid in cids:
+                if cid not in seen_cids:
+                    seen_cids.add(cid)
+                    candidate_cids.append(cid)
 
-        filtered = fetch_video_details(candidate_ids, now)
+        profiles = fetch_channel_profiles(candidate_cids)
+        micro_cids = [
+            cid for cid, p in profiles.items()
+            if 0 <= p["subscribers"] <= MAX_SUBSCRIBERS
+        ][:MAX_CHANNEL_CHECKS_PER_SCOPE]
 
-        for v in filtered:
+        print(f"[{scope_key}] Aday kanal: {len(profiles)}, <=20K kontrol edilen: {len(micro_cids)}")
+
+        rows = []
+        for cid in micro_cids:
+            prof = profiles[cid]
+            metrics = evaluate_30d_longform_consistency(
+                uploads_playlist_id=prof["uploads_playlist"],
+                subscribers=prof["subscribers"],
+                cutoff_utc=cutoff_30d,
+            )
+            if not metrics:
+                continue
+
+            row = {
+                "channel_id": cid,
+                "channel_title": prof["title"],
+                "subscribers": prof["subscribers"],
+                **metrics,
+            }
+            rows.append(row)
+
             conn.execute(
                 """
-                INSERT INTO video_snapshots (
-                    run_date, scope_key, video_id, channel_id, channel_title,
-                    subscribers, recent_30d_hits, title, pattern, published_at,
-                    duration_sec, views, vpd, views_per_sub, url
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO channel_snapshots (
+                    run_date, scope_key, channel_id, channel_title, subscribers,
+                    recent_30d_long_count, median_30d_views, second_best_30d_views,
+                    max_30d_views, consistency_score, pattern, sample_title, sample_url
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    today, scope_key, v["video_id"], v["channel_id"], v["channel_title"],
-                    v["subscribers"], v["recent_30d_hits"], v["title"], v["pattern"],
-                    v["published_at"], v["duration_sec"], v["views"], v["vpd"],
-                    v["views_per_sub"], v["url"],
+                    today, scope_key, cid, row["channel_title"], row["subscribers"],
+                    row["recent_30d_long_count"], row["median_30d_views"],
+                    row["second_best_30d_views"], row["max_30d_views"],
+                    row["consistency_score"], row["pattern"], row["sample_title"], row["sample_url"],
                 ),
             )
+
         conn.commit()
+        rows.sort(key=lambda r: (r["consistency_score"], r["median_30d_views"]), reverse=True)
+        results[scope_key] = rows
+        csv_paths.append(write_scope_csv(scope_key, rows))
 
-        rows = aggregate_breakouts(filtered)
-        niche_results[scope_key] = rows
-        csv_paths.append(write_outputs(scope_key, rows))
-
-    write_latest_json(niche_results, today)
+    write_latest_json(results, today)
     conn.close()
 
-    send_combined_gmail_report(niche_results, csv_paths, today)
+    send_gmail_report(results, csv_paths, today)
     print(f"Tamamlandi ({today}).")
 
 
