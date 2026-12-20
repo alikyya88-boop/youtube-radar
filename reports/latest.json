@@ -1,12 +1,91 @@
 {
   "run_date": "2026-12-20",
-  "mode": "micro_channel_30d_momentum_8dk_plus",
-  "max_subscribers": 10000,
-  "recent_days": 30,
-  "min_recent_hits": 2,
-  "min_recent_video_views": 5000,
+  "mode": "global_faceless_consistent_micro",
+  "max_subscribers": 20000,
+  "min_longform_sec": 480,
+  "min_recent_long_videos": 2,
   "scopes": {
-    "faceless_doc_MICRO": [],
-    "faceless_science_MICRO": []
+    "faceless_doc_CONSISTENT": [
+      {
+        "channel_id": "UCSVBKi5rLhgP_vt0jG7NcAw",
+        "channel_title": "Beneath Every Rock",
+        "subscribers": 501,
+        "recent_30d_long_count": 17,
+        "median_30d_views": 5481.0,
+        "second_best_30d_views": 32700,
+        "max_30d_views": 77294,
+        "consistency_score": 171.67,
+        "pattern": "where did mallory irvine",
+        "sample_title": "Where Did Mallory and Irvine Fall? 20,000 Simulations Point to One Spot.",
+        "sample_url": "https://www.youtube.com/watch?v=bKwupl7624g"
+      },
+      {
+        "channel_id": "UCQ64xirJBYagygUDNGz1-5A",
+        "channel_title": "HiddenGuy Explainer ",
+        "subscribers": 10300,
+        "recent_30d_long_count": 4,
+        "median_30d_views": 140928.5,
+        "second_best_30d_views": 200703,
+        "max_30d_views": 278815,
+        "consistency_score": 66.76,
+        "pattern": "origins legendary memes explained",
+        "sample_title": "The Origins of Legendary Memes Explained [2]",
+        "sample_url": "https://www.youtube.com/watch?v=GXtETjZcIYA"
+      },
+      {
+        "channel_id": "UCWgGsT1a-K-x11Pw_u8SmTA",
+        "channel_title": "The Criminal Psyche",
+        "subscribers": 7550,
+        "recent_30d_long_count": 4,
+        "median_30d_views": 33296.0,
+        "second_best_30d_views": 56241,
+        "max_30d_views": 58929,
+        "consistency_score": 25.66,
+        "pattern": "serial killer his black",
+        "sample_title": "A Serial Killer and his Black Magic Powers: The Kerala Double Murder Case",
+        "sample_url": "https://www.youtube.com/watch?v=62IiJJymRLI"
+      }
+    ],
+    "faceless_science_CONSISTENT": [
+      {
+        "channel_id": "UCjNjtM5zEZA3mDK6IKm3YnQ",
+        "channel_title": "Brainplainer",
+        "subscribers": 421,
+        "recent_30d_long_count": 5,
+        "median_30d_views": 2439.0,
+        "second_best_30d_views": 7632,
+        "max_30d_views": 8111,
+        "consistency_score": 41.74,
+        "pattern": "every sleep glitch explain",
+        "sample_title": "Every Sleep Glitch You Can't Explain",
+        "sample_url": "https://www.youtube.com/watch?v=hBhhmeqWcm4"
+      },
+      {
+        "channel_id": "UCe9bc7Xipk4xczGKD3kSBTg",
+        "channel_title": "Klenn Explains Science",
+        "subscribers": 1550,
+        "recent_30d_long_count": 11,
+        "median_30d_views": 6173.0,
+        "second_best_30d_views": 82329,
+        "max_30d_views": 186746,
+        "consistency_score": 41.22,
+        "pattern": "scientists tried split photon",
+        "sample_title": "Scientists Just Tried to Split a Photon... And Reality Broke - Klenn Explains",
+        "sample_url": "https://www.youtube.com/watch?v=NFRNgDjlpqA"
+      },
+      {
+        "channel_id": "UCrGRgs9Ym_VHjs1bSSS3I2g",
+        "channel_title": "Karakulya Explains Reality",
+        "subscribers": 2900,
+        "recent_30d_long_count": 7,
+        "median_30d_views": 9575.0,
+        "second_best_30d_views": 22962,
+        "max_30d_views": 490023,
+        "consistency_score": 12.64,
+        "pattern": "every number shouldn exist",
+        "sample_title": "Every Number That Shouldn't Exist Explained in 11 Minutes",
+        "sample_url": "https://www.youtube.com/watch?v=nA8f7NJ2TZc"
+      }
+    ]
   }
 }
