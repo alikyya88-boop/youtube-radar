@@ -5,7 +5,7 @@ import os
 import re
 import smtplib
 import sqlite3
-from collections import Counter, defaultdict
+from collections import Counter
 from email import encoders
 from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
@@ -36,7 +36,7 @@ MAX_CHANNEL_CHECKS_PER_SCOPE = 30   # Kota korumasi
 CHANNEL_BLOCKLIST = {
     "netflix", "pbs", "frontline", "nova", "ted-ed", "kurzgesagt",
     "veritasium", "vsauce", "oversimplified", "bbc", "cnn", "national geographic",
-    "vox", "vice", "history", " CNBC", " Bloomberg",
+    "vox", "vice", "history", "cnbc", "bloomberg",
 }
 
 SCOPES = {
@@ -158,7 +158,7 @@ def is_faceless_candidate(title: str, description: str = "") -> bool:
 
 def is_blocked_channel(channel_title: str) -> bool:
     low = (channel_title or "").lower().strip()
-    return any(b.strip() in low for b in CHANNEL_BLOCKLIST)
+    return any(b in low for b in CHANNEL_BLOCKLIST)
 
 
 def yt_get_json(endpoint: str, params: dict) -> dict:
@@ -183,7 +183,7 @@ def search_candidate_channels(
             "part": "snippet",
             "q": query,
             "type": "video",
-            "videoDuration": "medium",  # 4-20 dk araligini de kacirmamak icin
+            "videoDuration": "medium",
             "order": order,
             "publishedAfter": published_after_iso,
             "regionCode": region_code,
@@ -310,7 +310,6 @@ def evaluate_30d_longform_consistency(
     if med_views < MIN_MEDIAN_RECENT_VIEWS or second_best < MIN_SECOND_BEST_VIEWS:
         return None
 
-    # Tek videoda patlama cezasi: medyan ve 2. en iyi video agirlikli tutarlilik
     ratio_to_sub = med_views / max(subscribers, 1)
     balance = second_best / max(max_views, 1)
     consistency_score = round(ratio_to_sub * (0.5 + balance) * len(long_videos), 2)
@@ -332,12 +331,20 @@ def write_scope_csv(scope_key: str, rows: list[dict]) -> str:
     os.makedirs(REPORTS_DIR, exist_ok=True)
     csv_path = os.path.join(REPORTS_DIR, f"{scope_key}_consistent.csv")
     fieldnames = [
-        "channel_title", "subscribers", "recent_30d_long_count",
-        "median_30d_views", "second_best_30d_views", "max_30d_views",
-        "consistency_score", "pattern", "sample_title", "sample_url",
+        "channel_id",
+        "channel_title",
+        "subscribers",
+        "recent_30d_long_count",
+        "median_30d_views",
+        "second_best_30d_views",
+        "max_30d_views",
+        "consistency_score",
+        "pattern",
+        "sample_title",
+        "sample_url",
     ]
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         for r in rows:
             writer.writerow(r)
