@@ -1,21 +1,12 @@
 {
   "run_date": "2026-12-20",
-  "mode": "small_channel_breakout_8dk_plus",
-  "max_subscribers": 75000,
+  "mode": "micro_channel_30d_momentum_8dk_plus",
+  "max_subscribers": 10000,
+  "recent_days": 30,
+  "min_recent_hits": 2,
+  "min_recent_video_views": 5000,
   "scopes": {
-    "faceless_doc_BREAKOUT": [],
-    "faceless_science_BREAKOUT": [
-      {
-        "pattern": "oddly rendered plays off",
-        "video_count": 1,
-        "unique_channels": 1,
-        "top_subscribers": 19800,
-        "top_views_per_sub": 3.64,
-        "top_vpd": 8616.3,
-        "sample_channel": "woblo simulation",
-        "sample_title": "Oddly Rendered – Plays off oddly satisfying Blender Simulation with a 3D twist.",
-        "sample_url": "https://www.youtube.com/watch?v=zqPdVD1WjRk"
-      }
-    ]
+    "faceless_doc_MICRO": [],
+    "faceless_science_MICRO": []
   }
 }
