@@ -1,4 +1,0 @@
-google-api-python-client
-requests
-gspread
-google-auth
