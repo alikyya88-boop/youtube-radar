@@ -6,10 +6,10 @@ import re
 import smtplib
 import sqlite3
 from collections import Counter, defaultdict
+from email import encoders
+from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from email.mime.base import MIMEBase
-from email import encoders
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
@@ -22,11 +22,12 @@ DB_PATH = "radar.db"
 REPORTS_DIR = "reports"
 MIN_LONGFORM_SEC = 480  # 8 dakika
 
-# Küçük/yeni kanal eşiği (patlama aramak için)
-MAX_SUBSCRIBERS = 75_000
-MIN_VIEWS = 25_000
-MIN_VPD = 500.0
-PUBLISHED_AFTER_DAYS = 180  # Son 6 ay icinde patlayanlar
+# Katı küçük kanal + son 30 gün ivme kriterleri
+MAX_SUBSCRIBERS = 10_000
+RECENT_DAYS = 30
+MIN_RECENT_HITS = 2
+MIN_RECENT_VIDEO_VIEWS = 5_000
+SEARCH_PUBLISHED_AFTER_DAYS = 120
 
 CHANNEL_BLOCKLIST = {
     "netflix", "pbs", "frontline", "nova", "ted-ed", "kurzgesagt",
@@ -34,7 +35,7 @@ CHANNEL_BLOCKLIST = {
 }
 
 SCOPES = {
-    "faceless_doc_BREAKOUT": {
+    "faceless_doc_MICRO": {
         "regionCode": "US",
         "relevanceLanguage": "en",
         "queries": [
@@ -42,9 +43,9 @@ SCOPES = {
             "why nobody talks about this mystery",
             "animated history story",
         ],
-        "max_results_per_query": 18,
+        "max_results_per_query": 20,
     },
-    "faceless_science_BREAKOUT": {
+    "faceless_science_MICRO": {
         "regionCode": "US",
         "relevanceLanguage": "en",
         "queries": [
@@ -52,7 +53,7 @@ SCOPES = {
             "space explained 3d animation",
             "physics paradox explained",
         ],
-        "max_results_per_query": 18,
+        "max_results_per_query": 20,
     },
 }
 
@@ -87,6 +88,7 @@ def init_db(conn: sqlite3.Connection) -> None:
             channel_id TEXT NOT NULL,
             channel_title TEXT NOT NULL,
             subscribers INTEGER NOT NULL,
+            recent_30d_hits INTEGER NOT NULL,
             title TEXT NOT NULL,
             pattern TEXT NOT NULL,
             published_at TEXT NOT NULL,
@@ -148,7 +150,13 @@ def yt_get_json(endpoint: str, params: dict) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def search_videos(query: str, region_code: str, relevance_lang: str, max_results: int, published_after_iso: str) -> list[str]:
+def search_videos(
+    query: str,
+    region_code: str,
+    relevance_lang: str,
+    max_results: int,
+    published_after_iso: str,
+) -> list[str]:
     data = yt_get_json(
         "search",
         {
@@ -170,8 +178,8 @@ def search_videos(query: str, region_code: str, relevance_lang: str, max_results
     ]
 
 
-def fetch_channel_subscribers(channel_ids: list[str]) -> dict[str, int]:
-    subs: dict[str, int] = {}
+def fetch_channel_profiles(channel_ids: list[str]) -> dict[str, dict]:
+    profiles: dict[str, dict] = {}
     unique_ids = [cid for cid in dict.fromkeys(channel_ids) if cid]
     for i in range(0, len(unique_ids), 50):
         chunk = unique_ids[i:i + 50]
@@ -179,7 +187,7 @@ def fetch_channel_subscribers(channel_ids: list[str]) -> dict[str, int]:
             "channels",
             {
                 "key": YOUTUBE_API_KEY,
-                "part": "statistics",
+                "part": "statistics,contentDetails",
                 "id": ",".join(chunk),
             },
         )
@@ -187,15 +195,72 @@ def fetch_channel_subscribers(channel_ids: list[str]) -> dict[str, int]:
             cid = item.get("id", "")
             stats = item.get("statistics", {})
             hidden = bool(stats.get("hiddenSubscriberCount", False))
-            count = int(stats.get("subscriberCount", 0) or 0)
-            subs[cid] = -1 if hidden else count
-    return subs
+            subs = -1 if hidden else int(stats.get("subscriberCount", 0) or 0)
+            uploads_id = (
+                item.get("contentDetails", {})
+                .get("relatedPlaylists", {})
+                .get("uploads", "")
+            )
+            profiles[cid] = {"subscribers": subs, "uploads_playlist": uploads_id}
+    return profiles
 
 
-def fetch_video_details(video_ids: list[str]) -> list[dict]:
+def count_recent_30d_hits(uploads_playlist_id: str, cutoff_utc: dt.datetime) -> tuple[int, int]:
+    """Son 30 günde yayınlanan ve 5000+ izlenen video sayısını ve max izlenmeyi döndürür."""
+    if not uploads_playlist_id:
+        return 0, 0
+
+    data = yt_get_json(
+        "playlistItems",
+        {
+            "key": YOUTUBE_API_KEY,
+            "part": "contentDetails",
+            "playlistId": uploads_playlist_id,
+            "maxResults": 25,
+        },
+    )
+    recent_video_ids = []
+    for item in data.get("items", []):
+        cd = item.get("contentDetails", {})
+        vid = cd.get("videoId")
+        pub_raw = cd.get("videoPublishedAt", "")
+        if not vid or not pub_raw:
+            continue
+        try:
+            pub_dt = dt.datetime.fromisoformat(pub_raw.replace("Z", "+00:00"))
+        except Exception:
+            continue
+        if pub_dt >= cutoff_utc:
+            recent_video_ids.append(vid)
+
+    if len(recent_video_ids) < MIN_RECENT_HITS:
+        return len(recent_video_ids), 0
+
+    hits = 0
+    max_views = 0
+    for i in range(0, len(recent_video_ids), 50):
+        chunk = recent_video_ids[i:i + 50]
+        vdata = yt_get_json(
+            "videos",
+            {
+                "key": YOUTUBE_API_KEY,
+                "part": "statistics",
+                "id": ",".join(chunk),
+            },
+        )
+        for item in vdata.get("items", []):
+            views = int(item.get("statistics", {}).get("viewCount", 0) or 0)
+            if views > max_views:
+                max_views = views
+            if views > MIN_RECENT_VIDEO_VIEWS:
+                hits += 1
+
+    return hits, max_views
+
+
+def fetch_video_details(video_ids: list[str], now: dt.datetime) -> list[dict]:
     if not video_ids:
         return []
-    now = dt.datetime.now(dt.timezone.utc)
     raw_videos = []
     channel_ids = []
 
@@ -229,9 +294,6 @@ def fetch_video_details(video_ids: list[str]) -> list[dict]:
                 continue
 
             views = int(stats.get("viewCount", 0) or 0)
-            if views < MIN_VIEWS:
-                continue
-
             published_raw = snippet.get("publishedAt", "")
             try:
                 pub_dt = dt.datetime.fromisoformat(published_raw.replace("Z", "+00:00"))
@@ -240,9 +302,6 @@ def fetch_video_details(video_ids: list[str]) -> list[dict]:
                 age_days = 30.0
 
             vpd = views / age_days
-            if vpd < MIN_VPD:
-                continue
-
             vid = item.get("id", "")
             channel_ids.append(channel_id)
             raw_videos.append(
@@ -260,15 +319,30 @@ def fetch_video_details(video_ids: list[str]) -> list[dict]:
                 }
             )
 
-    subs_map = fetch_channel_subscribers(channel_ids)
+    profiles = fetch_channel_profiles(channel_ids)
+    cutoff_30d = now - dt.timedelta(days=RECENT_DAYS)
+    momentum_cache: dict[str, tuple[int, int]] = {}
     results = []
+
     for v in raw_videos:
-        sub_count = subs_map.get(v["channel_id"], -1)
-        # Abonesi gizli olanlari veya MAX_SUBSCRIBERS ustundekileri ele
-        if sub_count < 0 or sub_count > MAX_SUBSCRIBERS:
+        cid = v["channel_id"]
+        prof = profiles.get(cid)
+        if not prof:
             continue
-        vps = v["views"] / max(sub_count, 1)
-        v["subscribers"] = sub_count
+        subs = prof["subscribers"]
+        if subs < 0 or subs > MAX_SUBSCRIBERS:
+            continue
+
+        if cid not in momentum_cache:
+            momentum_cache[cid] = count_recent_30d_hits(prof["uploads_playlist"], cutoff_30d)
+        hits_30d, max_30d_views = momentum_cache[cid]
+        if hits_30d < MIN_RECENT_HITS:
+            continue
+
+        vps = v["views"] / max(subs, 1)
+        v["subscribers"] = subs
+        v["recent_30d_hits"] = hits_30d
+        v["recent_30d_max_views"] = max_30d_views
         v["views_per_sub"] = round(vps, 2)
         results.append(v)
 
@@ -282,7 +356,7 @@ def aggregate_breakouts(videos: list[dict]) -> list[dict]:
 
     rows = []
     for pattern, items in grouped.items():
-        top = max(items, key=lambda x: (x["views_per_sub"], x["vpd"]))
+        top = max(items, key=lambda x: (x["recent_30d_hits"], x["views_per_sub"], x["vpd"]))
         channels = Counter(x["channel_id"] for x in items if x["channel_id"])
         rows.append(
             {
@@ -290,6 +364,7 @@ def aggregate_breakouts(videos: list[dict]) -> list[dict]:
                 "video_count": len(items),
                 "unique_channels": len(channels),
                 "top_subscribers": top["subscribers"],
+                "recent_30d_hits": top["recent_30d_hits"],
                 "top_views_per_sub": top["views_per_sub"],
                 "top_vpd": round(top["vpd"], 1),
                 "sample_channel": top["channel_title"],
@@ -299,7 +374,7 @@ def aggregate_breakouts(videos: list[dict]) -> list[dict]:
         )
 
     rows.sort(
-        key=lambda r: (r["top_views_per_sub"], r["top_vpd"], r["unique_channels"]),
+        key=lambda r: (r["recent_30d_hits"], r["top_views_per_sub"], r["top_vpd"]),
         reverse=True,
     )
     return rows
@@ -310,7 +385,8 @@ def write_outputs(scope_key: str, rows: list[dict]) -> str:
     csv_path = os.path.join(REPORTS_DIR, f"{scope_key}_formats.csv")
     fieldnames = [
         "pattern", "video_count", "unique_channels", "top_subscribers",
-        "top_views_per_sub", "top_vpd", "sample_channel", "sample_title", "sample_url",
+        "recent_30d_hits", "top_views_per_sub", "top_vpd",
+        "sample_channel", "sample_title", "sample_url",
     ]
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -325,8 +401,11 @@ def write_latest_json(niche_results: dict[str, list[dict]], today: str) -> str:
     json_path = os.path.join(REPORTS_DIR, "latest.json")
     payload = {
         "run_date": today,
-        "mode": "small_channel_breakout_8dk_plus",
+        "mode": "micro_channel_30d_momentum_8dk_plus",
         "max_subscribers": MAX_SUBSCRIBERS,
+        "recent_days": RECENT_DAYS,
+        "min_recent_hits": MIN_RECENT_HITS,
+        "min_recent_video_views": MIN_RECENT_VIDEO_VIEWS,
         "scopes": niche_results,
     }
     with open(json_path, "w", encoding="utf-8") as f:
@@ -339,15 +418,18 @@ def send_combined_gmail_report(niche_results: dict[str, list[dict]], csv_paths: 
         print("Gmail secrets eksik, e-posta atlandi.")
         return
 
-    lines = [f"YouTube Radar (Kucuk Kanal Patlama - 8dk+, <={MAX_SUBSCRIBERS} sub) - {today}", ""]
+    lines = [
+        f"YouTube Radar (<=10K Sub, 30gunde >=2 video >5K, 8dk+) - {today}",
+        "",
+    ]
     for scope_key, rows in niche_results.items():
         lines.append(f"=== {scope_key} ===")
         if not rows:
-            lines.append("Kriterlere uyan kucuk kanal patlamasi bulunamadi.")
+            lines.append("Bu katı kritere uyan kanal bulunamadi.")
         for idx, r in enumerate(rows[:10], 1):
             lines.append(
-                f"{idx}. [{r['pattern']}] {r['sample_channel']} ({r['top_subscribers']} sub) | "
-                f"V/Sub:{r['top_views_per_sub']} VPD:{r['top_vpd']} | "
+                f"{idx}. [{r['pattern']}] {r['sample_channel']} ({r['top_subscribers']} sub, "
+                f"30g:>5K:{r['recent_30d_hits']}) | V/Sub:{r['top_views_per_sub']} VPD:{r['top_vpd']} | "
                 f"{r['sample_title']} -> {r['sample_url']}"
             )
         lines.append("")
@@ -355,7 +437,7 @@ def send_combined_gmail_report(niche_results: dict[str, list[dict]], csv_paths: 
     msg = MIMEMultipart()
     msg["From"] = GMAIL_SENDER
     msg["To"] = GMAIL_RECEIVER
-    msg["Subject"] = f"YouTube Radar Kucuk Kanal Patlama Raporu ({today})"
+    msg["Subject"] = f"YouTube Radar Micro Kanal Raporu ({today})"
     msg.attach(MIMEText("\n".join(lines), "plain", "utf-8"))
 
     for path in csv_paths:
@@ -378,7 +460,9 @@ def main() -> None:
 
     now = dt.datetime.now(dt.timezone.utc)
     today = now.strftime("%Y-%m-%d")
-    published_after_iso = (now - dt.timedelta(days=PUBLISHED_AFTER_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    published_after_iso = (
+        now - dt.timedelta(days=SEARCH_PUBLISHED_AFTER_DAYS)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     conn = sqlite3.connect(DB_PATH)
     init_db(conn)
@@ -403,21 +487,22 @@ def main() -> None:
                     seen_ids.add(vid)
                     candidate_ids.append(vid)
 
-        filtered = fetch_video_details(candidate_ids)
+        filtered = fetch_video_details(candidate_ids, now)
 
         for v in filtered:
             conn.execute(
                 """
                 INSERT INTO video_snapshots (
                     run_date, scope_key, video_id, channel_id, channel_title,
-                    subscribers, title, pattern, published_at, duration_sec,
-                    views, vpd, views_per_sub, url
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    subscribers, recent_30d_hits, title, pattern, published_at,
+                    duration_sec, views, vpd, views_per_sub, url
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     today, scope_key, v["video_id"], v["channel_id"], v["channel_title"],
-                    v["subscribers"], v["title"], v["pattern"], v["published_at"],
-                    v["duration_sec"], v["views"], v["vpd"], v["views_per_sub"], v["url"],
+                    v["subscribers"], v["recent_30d_hits"], v["title"], v["pattern"],
+                    v["published_at"], v["duration_sec"], v["views"], v["vpd"],
+                    v["views_per_sub"], v["url"],
                 ),
             )
         conn.commit()
