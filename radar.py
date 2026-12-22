@@ -26,11 +26,12 @@ REPORTS_DIR = "reports"
 # Temel kriterler
 MAX_SUBSCRIBERS = 20_000
 MIN_LONGFORM_SEC = 480  # 8 dakika
+MAX_LONGFORM_SEC = 3600  # 60 dakika, daha uzun videolar sayilmaz
 RECENT_DAYS = 30
 SEARCH_WINDOW_DAYS = 90
 
 # Tutarlilik (tek videoda patlama degil, oturmus format)
-MIN_RECENT_LONG_VIDEOS = 2          # Son 30 gunde en az 2 uzun (8dk+) video
+MIN_RECENT_LONG_VIDEOS = 2          # Son 30 gunde en az 2 uzun (8-60 dk) video
 MIN_MEDIAN_RECENT_VIEWS = 2_000     # Son 30 gundeki uzun videolarin medyan izlenmesi
 MIN_SECOND_BEST_VIEWS = 1_500       # En iyi 2. uzun videonun tabani (tek hit eleme)
 MIN_SECOND_TO_BEST_RATIO = 0.15     # 2. video, en iyi videonun en az %15'i kadar izlenmeli
@@ -330,7 +331,7 @@ def evaluate_30d_longform_consistency(
         )
         for item in v_data.get("items", []):
             dur = parse_iso8601_duration(item.get("contentDetails", {}).get("duration", ""))
-            if dur < MIN_LONGFORM_SEC:
+            if not MIN_LONGFORM_SEC <= dur <= MAX_LONGFORM_SEC:
                 continue
             snippet = item.get("snippet", {})
             title = snippet.get("title", "")
@@ -487,6 +488,7 @@ def write_latest_json(results: dict[str, list[dict]], today: str) -> str:
         "mode": "global_faceless_consistent_micro",
         "max_subscribers": MAX_SUBSCRIBERS,
         "min_longform_sec": MIN_LONGFORM_SEC,
+        "max_longform_sec": MAX_LONGFORM_SEC,
         "min_recent_long_videos": MIN_RECENT_LONG_VIDEOS,
         "scopes": results,
     }
@@ -501,7 +503,7 @@ def send_gmail_report(results: dict[str, list[dict]], csv_paths: list[str], toda
         return
 
     lines = [
-        f"YouTube Radar (Tutarli Global Faceless - <=20K Sub, 8dk+, 30g >=2 uzun) - {today}",
+        f"YouTube Radar (Tutarli Global Faceless - <=20K Sub, 8-60dk, 30g >=2 uzun) - {today}",
         "",
     ]
     # Ilk 10'a giremeyen isaretli kanallar da gorunsun diye once ozet
