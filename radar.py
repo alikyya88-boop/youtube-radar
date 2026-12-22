@@ -35,6 +35,12 @@ MIN_SECOND_BEST_VIEWS = 1_500       # En iyi 2. uzun videonun tabani (tek hit el
 MIN_SECOND_TO_BEST_RATIO = 0.15     # 2. video, en iyi videonun en az %15'i kadar izlenmeli
 MAX_CHANNEL_CHECKS_PER_SCOPE = 150  # Kota korumasi (kanal basina ~2 birim, gunluk kota 10.000)
 
+# "Hizli buyuyor" isareti: abone artisi, radar.db'deki eski kayitlarla karsilastirilir
+GROWTH_WINDOW_DAYS = 14             # En fazla bu kadar eski kayda bakilir
+GROWTH_MIN_DAYS = 2                 # Daha kisa arada yuzde guvenilir degil
+GROWTH_MIN_WEEKLY_PCT = 15.0        # Haftalik hiza cevrilmis abone artisi
+GROWTH_MIN_NEW_SUBS = 25            # Cok kucuk kanallarda yaniltici yuzdeyi eler
+
 # YouTube aramasi: medium = 4-20 dk, long = 20 dk ustu
 SEARCH_DURATIONS = ("medium", "long")
 
@@ -362,6 +368,59 @@ def evaluate_30d_longform_consistency(
     }
 
 
+def channel_history(
+    conn: sqlite3.Connection, channel_id: str, subscribers: int, today: str
+) -> dict:
+    """Kanali onceki gunlerin kayitlariyla karsilastirir (bugunku kayitlar sayilmaz)."""
+    first_seen = conn.execute(
+        "SELECT MIN(run_date) FROM channel_snapshots WHERE channel_id = ? AND run_date < ?",
+        (channel_id, today),
+    ).fetchone()[0]
+    history = {
+        "is_new": first_seen is None,
+        "first_seen": first_seen or today,
+        "is_growing": False,
+        "subs_gained": None,
+        "growth_days": None,
+        "weekly_growth_pct": None,
+    }
+
+    today_date = dt.date.fromisoformat(today)
+    window_start = (today_date - dt.timedelta(days=GROWTH_WINDOW_DAYS)).isoformat()
+    baseline = conn.execute(
+        """
+        SELECT run_date, subscribers FROM channel_snapshots
+        WHERE channel_id = ? AND run_date >= ? AND run_date < ?
+        ORDER BY run_date, id LIMIT 1
+        """,
+        (channel_id, window_start, today),
+    ).fetchone()
+    if not baseline or baseline[1] <= 0:
+        return history
+
+    days = (today_date - dt.date.fromisoformat(baseline[0])).days
+    if days < GROWTH_MIN_DAYS:
+        return history
+    gained = subscribers - baseline[1]
+    weekly_pct = round(gained / baseline[1] * 100 * 7 / days, 1)
+    history.update(
+        subs_gained=gained,
+        growth_days=days,
+        weekly_growth_pct=weekly_pct,
+        is_growing=gained >= GROWTH_MIN_NEW_SUBS and weekly_pct >= GROWTH_MIN_WEEKLY_PCT,
+    )
+    return history
+
+
+def channel_marks(row: dict) -> str:
+    marks = []
+    if row["is_new"]:
+        marks.append("[YENİ]")
+    if row["is_growing"]:
+        marks.append(f"[HIZLI BÜYÜYOR: {row['growth_days']} günde +{row['subs_gained']} abone]")
+    return " ".join(marks)
+
+
 def write_scope_csv(scope_key: str, rows: list[dict]) -> str:
     os.makedirs(REPORTS_DIR, exist_ok=True)
     csv_path = os.path.join(REPORTS_DIR, f"{scope_key}_consistent.csv")
@@ -377,6 +436,12 @@ def write_scope_csv(scope_key: str, rows: list[dict]) -> str:
         "pattern",
         "sample_title",
         "sample_url",
+        "is_new",
+        "first_seen",
+        "is_growing",
+        "subs_gained",
+        "growth_days",
+        "weekly_growth_pct",
     ]
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
@@ -411,13 +476,27 @@ def send_gmail_report(results: dict[str, list[dict]], csv_paths: list[str], toda
         f"YouTube Radar (Tutarli Global Faceless - <=20K Sub, 8dk+, 30g >=2 uzun) - {today}",
         "",
     ]
+    # Ilk 10'a giremeyen isaretli kanallar da gorunsun diye once ozet
+    all_rows = [r for rows in results.values() for r in rows]
+    for heading, key in (("HIZLI BÜYÜYEN KANALLAR", "is_growing"), ("YENİ KANALLAR", "is_new")):
+        marked = {r["channel_id"]: r for r in all_rows if r[key]}
+        lines.append(f"*** {heading} ({len(marked)}) ***")
+        for r in marked.values():
+            growth = f" | {r['growth_days']} günde +{r['subs_gained']} abone" if r["is_growing"] else ""
+            lines.append(
+                f"- {r['channel_title']} ({r['subscribers']} sub) | "
+                f"Medyan:{r['median_30d_views']}{growth} -> {r['sample_url']}"
+            )
+        lines.append("")
+
     for scope_key, rows in results.items():
         lines.append(f"=== {scope_key} ===")
         if not rows:
             lines.append("Bu tutarlilik kriterine uyan kanal bulunamadi.")
         for idx, r in enumerate(rows[:10], 1):
+            marks = channel_marks(r)
             lines.append(
-                f"{idx}. {r['channel_title']} ({r['subscribers']} sub) | "
+                f"{idx}. {marks + ' ' if marks else ''}{r['channel_title']} ({r['subscribers']} sub) | "
                 f"30g Uzun:{r['recent_30d_long_count']} Medyan:{r['median_30d_views']} "
                 f"2.EnIyi:{r['second_best_30d_views']} Skor:{r['consistency_score']} | "
                 f"{r['sample_title']} -> {r['sample_url']}"
@@ -503,6 +582,7 @@ def main() -> None:
                 "channel_title": prof["title"],
                 "subscribers": prof["subscribers"],
                 **metrics,
+                **channel_history(conn, cid, prof["subscribers"], today),
             }
             rows.append(row)
 
