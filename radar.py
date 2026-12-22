@@ -11,6 +11,7 @@ from email import encoders
 from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
@@ -34,6 +35,10 @@ MIN_MEDIAN_RECENT_VIEWS = 2_000     # Son 30 gundeki uzun videolarin medyan izle
 MIN_SECOND_BEST_VIEWS = 1_500       # En iyi 2. uzun videonun tabani (tek hit eleme)
 MIN_SECOND_TO_BEST_RATIO = 0.15     # 2. video, en iyi videonun en az %15'i kadar izlenmeli
 MAX_CHANNEL_CHECKS_PER_SCOPE = 150  # Kota korumasi (kanal basina ~2 birim, gunluk kota 10.000)
+
+# Daha once bulunan kanallar, aramada cikmasalar da her gun yeniden kontrol edilir
+TRACK_DAYS = 60                     # Bu kadar gundur kritere uymayan kanal takipten duser
+MAX_TRACKED_PER_SCOPE = 300         # Kota korumasi (kanal basina ~2 birim)
 
 # "Hizli buyuyor" isareti: abone artisi, radar.db'deki eski kayitlarla karsilastirilir
 GROWTH_WINDOW_DAYS = 14             # En fazla bu kadar eski kayda bakilir
@@ -96,6 +101,9 @@ FACELESS_NEGATIVE = (
 
 # Yalnizca baslikta aranir: program/yazilim egitimi videolari
 TUTORIAL_TITLE_WORDS = ("tutorial",)
+
+# Video basliginda ya da kanal adinda aranir: tam film yayinlayan kanallar
+FULL_MOVIE_PATTERN = re.compile(r"\bfull[\s-]+(?:length\s+)?(?:movies?|films?)\b", re.IGNORECASE)
 
 STOPWORDS = {
     "the", "and", "for", "with", "this", "that", "from", "what", "why",
@@ -180,6 +188,10 @@ def is_tutorial(title: str) -> bool:
     return any(word in low for word in TUTORIAL_TITLE_WORDS)
 
 
+def is_full_movie(title: str) -> bool:
+    return bool(FULL_MOVIE_PATTERN.search(title or ""))
+
+
 def is_english_video(snippet: dict) -> bool:
     lang = snippet.get("defaultAudioLanguage") or snippet.get("defaultLanguage") or ""
     if lang and not lang.lower().startswith("en"):
@@ -192,7 +204,7 @@ def is_english_video(snippet: dict) -> bool:
 
 def is_blocked_channel(channel_title: str) -> bool:
     low = (channel_title or "").lower().strip()
-    if low in BLOCKED_EXACT_NAMES:
+    if low in BLOCKED_EXACT_NAMES or is_full_movie(low):
         return True
     return any(re.search(rf"\b{re.escape(b)}\b", low) for b in BLOCKED_BRANDS)
 
@@ -323,7 +335,7 @@ def evaluate_30d_longform_consistency(
             snippet = item.get("snippet", {})
             title = snippet.get("title", "")
             desc = snippet.get("description", "")
-            if not is_english_video(snippet) or is_tutorial(title):
+            if not is_english_video(snippet) or is_tutorial(title) or is_full_movie(title):
                 continue
             if not is_faceless_candidate(title, desc):
                 continue
@@ -366,6 +378,22 @@ def evaluate_30d_longform_consistency(
         "sample_title": top_video["title"],
         "sample_url": top_video["url"],
     }
+
+
+def tracked_channel_ids(conn: sqlite3.Connection, scope_key: str, today: str) -> list[str]:
+    """Bu konuda yakin zamanda listeye girmis kanallar, en son gorulenler once."""
+    since = (dt.date.fromisoformat(today) - dt.timedelta(days=TRACK_DAYS)).isoformat()
+    rows = conn.execute(
+        """
+        SELECT channel_id FROM channel_snapshots
+        WHERE scope_key = ? AND run_date >= ?
+        GROUP BY channel_id
+        ORDER BY MAX(run_date) DESC, MAX(id) DESC
+        LIMIT ?
+        """,
+        (scope_key, since, MAX_TRACKED_PER_SCOPE),
+    ).fetchall()
+    return [row[0] for row in rows]
 
 
 def channel_history(
@@ -558,22 +586,37 @@ def main() -> None:
                         seen_cids.add(cid)
                         candidate_cids.append(cid)
 
-        profiles = fetch_channel_profiles(candidate_cids)
-        micro_cids = [
+        tracked = set(tracked_channel_ids(conn, scope_key, today))
+        profiles = fetch_channel_profiles(candidate_cids + sorted(tracked))
+        small_cids = [
             cid for cid, p in profiles.items()
             if 0 <= p["subscribers"] <= MAX_SUBSCRIBERS
-        ][:MAX_CHANNEL_CHECKS_PER_SCOPE]
+        ]
+        # Takiptekiler sinira takilmaz, sinir yalnizca aramadan gelen yeni adaylar icindir
+        tracked_cids = [cid for cid in small_cids if cid in tracked]
+        search_cids = [cid for cid in small_cids if cid not in tracked]
+        micro_cids = tracked_cids + search_cids[:MAX_CHANNEL_CHECKS_PER_SCOPE]
 
-        print(f"[{scope_key}] Aday kanal: {len(profiles)}, <=20K kontrol edilen: {len(micro_cids)}")
+        print(
+            f"[{scope_key}] Aday kanal: {len(profiles)}, <=20K kontrol edilen: {len(micro_cids)} "
+            f"(takipteki: {len(tracked_cids)})"
+        )
 
         rows = []
         for cid in micro_cids:
             prof = profiles[cid]
-            metrics = evaluate_30d_longform_consistency(
-                uploads_playlist_id=prof["uploads_playlist"],
-                subscribers=prof["subscribers"],
-                cutoff_utc=cutoff_30d,
-            )
+            try:
+                metrics = evaluate_30d_longform_consistency(
+                    uploads_playlist_id=prof["uploads_playlist"],
+                    subscribers=prof["subscribers"],
+                    cutoff_utc=cutoff_30d,
+                )
+            except HTTPError as err:
+                # Videolarini kaldiran tek bir kanal butun raporu durdurmasin
+                if err.code != 404:
+                    raise
+                print(f"Kanal atlandi (video listesi yok): {prof['title']}")
+                continue
             if not metrics:
                 continue
 
