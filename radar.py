@@ -5,6 +5,7 @@ import os
 import re
 import smtplib
 import sqlite3
+import unicodedata
 from collections import Counter
 from email import encoders
 from email.mime.base import MIMEBase
@@ -31,12 +32,21 @@ SEARCH_WINDOW_DAYS = 90
 MIN_RECENT_LONG_VIDEOS = 2          # Son 30 gunde en az 2 uzun (8dk+) video
 MIN_MEDIAN_RECENT_VIEWS = 2_000     # Son 30 gundeki uzun videolarin medyan izlenmesi
 MIN_SECOND_BEST_VIEWS = 1_500       # En iyi 2. uzun videonun tabani (tek hit eleme)
-MAX_CHANNEL_CHECKS_PER_SCOPE = 30   # Kota korumasi
+MIN_SECOND_TO_BEST_RATIO = 0.15     # 2. video, en iyi videonun en az %15'i kadar izlenmeli
+MAX_CHANNEL_CHECKS_PER_SCOPE = 150  # Kota korumasi (kanal basina ~2 birim, gunluk kota 10.000)
 
-CHANNEL_BLOCKLIST = {
-    "netflix", "pbs", "frontline", "nova", "ted-ed", "kurzgesagt",
-    "veritasium", "vsauce", "oversimplified", "bbc", "cnn", "national geographic",
-    "vox", "vice", "history", "cnbc", "bloomberg",
+# YouTube aramasi: medium = 4-20 dk, long = 20 dk ustu
+SEARCH_DURATIONS = ("medium", "long")
+
+# Kanal adinda ayri bir kelime olarak gecerse elenir ("BBC Earth" gibi)
+BLOCKED_BRANDS = (
+    "netflix", "pbs", "kurzgesagt", "veritasium", "vsauce", "bbc", "cnn",
+    "national geographic", "cnbc", "bloomberg",
+)
+
+# Gunluk dilde de gecen adlar: yalnizca kanal adi birebir buysa elenir
+BLOCKED_EXACT_NAMES = {
+    "frontline", "nova", "ted-ed", "oversimplified", "vox", "vice", "history",
 }
 
 SCOPES = {
@@ -77,6 +87,9 @@ FACELESS_NEGATIVE = (
     "unboxing", "haul", "live stream", "get ready with me",
     "#shorts", "#short", "shorts",
 )
+
+# Yalnizca baslikta aranir: program/yazilim egitimi videolari
+TUTORIAL_TITLE_WORDS = ("tutorial",)
 
 STOPWORDS = {
     "the", "and", "for", "with", "this", "that", "from", "what", "why",
@@ -156,9 +169,26 @@ def is_faceless_candidate(title: str, description: str = "") -> bool:
     return any(good in text for good in FACELESS_POSITIVE)
 
 
+def is_tutorial(title: str) -> bool:
+    low = title.lower()
+    return any(word in low for word in TUTORIAL_TITLE_WORDS)
+
+
+def is_english_video(snippet: dict) -> bool:
+    lang = snippet.get("defaultAudioLanguage") or snippet.get("defaultLanguage") or ""
+    if lang and not lang.lower().startswith("en"):
+        return False
+    # Dil etiketi yoksa ya da yanlissa: basliktaki harflerin cogu Latin olmali
+    letters = [ch for ch in snippet.get("title", "") if ch.isalpha()]
+    latin = [ch for ch in letters if "LATIN" in unicodedata.name(ch, "")]
+    return len(latin) >= 0.8 * len(letters)
+
+
 def is_blocked_channel(channel_title: str) -> bool:
     low = (channel_title or "").lower().strip()
-    return any(b in low for b in CHANNEL_BLOCKLIST)
+    if low in BLOCKED_EXACT_NAMES:
+        return True
+    return any(re.search(rf"\b{re.escape(b)}\b", low) for b in BLOCKED_BRANDS)
 
 
 def yt_get_json(endpoint: str, params: dict) -> dict:
@@ -175,6 +205,7 @@ def search_candidate_channels(
     order: str,
     max_results: int,
     published_after_iso: str,
+    video_duration: str,
 ) -> list[str]:
     data = yt_get_json(
         "search",
@@ -183,7 +214,7 @@ def search_candidate_channels(
             "part": "snippet",
             "q": query,
             "type": "video",
-            "videoDuration": "medium",
+            "videoDuration": video_duration,
             "order": order,
             "publishedAfter": published_after_iso,
             "regionCode": region_code,
@@ -248,7 +279,7 @@ def evaluate_30d_longform_consistency(
             "key": YOUTUBE_API_KEY,
             "part": "contentDetails",
             "playlistId": uploads_playlist_id,
-            "maxResults": 20,
+            "maxResults": 50,
         },
     )
     recent_ids = []
@@ -286,6 +317,8 @@ def evaluate_30d_longform_consistency(
             snippet = item.get("snippet", {})
             title = snippet.get("title", "")
             desc = snippet.get("description", "")
+            if not is_english_video(snippet) or is_tutorial(title):
+                continue
             if not is_faceless_candidate(title, desc):
                 continue
             views = int(item.get("statistics", {}).get("viewCount", 0) or 0)
@@ -308,6 +341,8 @@ def evaluate_30d_longform_consistency(
     max_views = views_list[0]
 
     if med_views < MIN_MEDIAN_RECENT_VIEWS or second_best < MIN_SECOND_BEST_VIEWS:
+        return None
+    if second_best < max_views * MIN_SECOND_TO_BEST_RATIO:
         return None
 
     ratio_to_sub = med_views / max(subscribers, 1)
@@ -429,18 +464,20 @@ def main() -> None:
         seen_cids = set()
 
         for q in cfg["queries"]:
-            cids = search_candidate_channels(
-                query=q,
-                region_code=cfg["regionCode"],
-                relevance_lang=cfg["relevanceLanguage"],
-                order=cfg["order"],
-                max_results=cfg["max_results_per_query"],
-                published_after_iso=published_after_iso,
-            )
-            for cid in cids:
-                if cid not in seen_cids:
-                    seen_cids.add(cid)
-                    candidate_cids.append(cid)
+            for duration in SEARCH_DURATIONS:
+                cids = search_candidate_channels(
+                    query=q,
+                    region_code=cfg["regionCode"],
+                    relevance_lang=cfg["relevanceLanguage"],
+                    order=cfg["order"],
+                    max_results=cfg["max_results_per_query"],
+                    published_after_iso=published_after_iso,
+                    video_duration=duration,
+                )
+                for cid in cids:
+                    if cid not in seen_cids:
+                        seen_cids.add(cid)
+                        candidate_cids.append(cid)
 
         profiles = fetch_channel_profiles(candidate_cids)
         micro_cids = [
