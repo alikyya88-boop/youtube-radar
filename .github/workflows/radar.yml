@@ -7,12 +7,16 @@ on:
 permissions:
   contents: write
 
+# İki çalıştırma aynı anda radar.db'ye yazmasın
+concurrency:
+  group: radar
+
 jobs:
   run-radar:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
       - run: pip install -r requirements.txt
@@ -22,13 +26,24 @@ jobs:
           GMAIL_SENDER: ${{ secrets.GMAIL_SENDER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           GMAIL_RECEIVER: ${{ secrets.GMAIL_RECEIVER }}
-          GOOGLE_SHEETS_CREDENTIALS_JSON: ${{ secrets.GOOGLE_SHEETS_CREDENTIALS_JSON }}
-          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
-        run: python radar.py --pages 1
+        run: python radar.py
       - name: Veritabanı ve raporları kaydet
+        # E-posta gönderilemese bile bulunan kanallar kaybolmasın
+        if: ${{ !cancelled() }}
         run: |
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
-          git add radar.db reports/ || true
-          git commit -m "chore: update radar data" || echo "Değişiklik yok"
-          git push || true
+          git add radar.db reports/
+          if git diff --cached --quiet; then
+            echo "Değişiklik yok"
+            exit 0
+          fi
+          git commit -m "chore: update radar data"
+          # Çalışma sürerken engel listesi değişmiş olabilir: önce onu al, sonra gönder
+          for attempt in 1 2 3 4 5; do
+            git pull --rebase origin "$GITHUB_REF_NAME" && git push origin "HEAD:$GITHUB_REF_NAME" && exit 0
+            git rebase --abort 2>/dev/null || true
+            sleep $((attempt * 3))
+          done
+          echo "::error::Radar verileri kaydedilemedi."
+          exit 1

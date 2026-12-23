@@ -1,5 +1,6 @@
 import csv
 import datetime as dt
+import http.client
 import importlib.util
 import io
 import json
@@ -8,6 +9,7 @@ import random
 import re
 import smtplib
 import sqlite3
+import time
 import unicodedata
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -15,7 +17,7 @@ from email import encoders
 from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
@@ -42,7 +44,7 @@ MIN_SECOND_TO_BEST_RATIO = 0.15     # 2. video, en iyi videonun en az %15'i kada
 
 # Daha once bulunan kanallar, aramada cikmasalar da her gun yeniden kontrol edilir
 TRACK_DAYS = 60                     # Bu kadar gundur kritere uymayan kanal takipten duser
-MAX_TRACKED = 600                   # Kota korumasi (kanal basina ~2 birim)
+MAX_TRACKED = 1200                  # Kota korumasi (kanal basina ~2 birim, gunde 2 calistirmaya yeter)
 
 # "Hizli buyuyor" isareti: abone artisi, radar.db'deki eski kayitlarla karsilastirilir
 GROWTH_WINDOW_DAYS = 14             # En fazla bu kadar eski kayda bakilir
@@ -51,6 +53,13 @@ GROWTH_MIN_WEEKLY_PCT = 15.0        # Haftalik hiza cevrilmis abone artisi
 GROWTH_MIN_NEW_SUBS = 25            # Cok kucuk kanallarda yaniltici yuzdeyi eler
 
 MAX_SUMMARY_ROWS = 30               # E-posta ozetindeki en fazla kanal
+
+# Gecici ag ve sunucu hatalarinda istek yeniden denenir
+API_RETRY_WAITS = (2, 8)            # Denemeler arasindaki bekleme (saniye)
+MAX_FAILED_CHANNELS = 10            # Art arda bu kadar kanal okunamazsa sorun geneldir, tarama biter
+
+# OSError: baglanti ve zaman asimi hatalari (URLError dahil); HTTPException: yarim kalan yanit
+NETWORK_ERRORS = (OSError, http.client.HTTPException)
 
 # YouTube aramasi: medium = 4-20 dk, long = 20 dk ustu
 SEARCH_DURATIONS = ("medium", "long")
@@ -272,7 +281,7 @@ def fetch_frame(video_id: str, frame: str) -> bytes | None:
     try:
         with urlopen(f"https://i.ytimg.com/vi/{video_id}/{frame}.jpg", timeout=20) as resp:
             return resp.read()
-    except (URLError, TimeoutError):
+    except NETWORK_ERRORS:
         return None
 
 
@@ -298,8 +307,23 @@ def load_blocked_channel_ids(path: str = BLOCKLIST_PATH) -> set[str]:
 def yt_get_json(endpoint: str, params: dict) -> dict:
     query = urlencode({k: v for k, v in params.items() if v is not None})
     url = f"https://www.googleapis.com/youtube/v3/{endpoint}?{query}"
-    with urlopen(url, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    for wait in (*API_RETRY_WAITS, None):
+        try:
+            with urlopen(url, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except NETWORK_ERRORS as err:
+            # 4xx (kota, silinmis kanal) tekrar denemekle duzelmez
+            if wait is None or (isinstance(err, HTTPError) and err.code < 500):
+                raise
+            time.sleep(wait)
+
+
+def describe_error(err: Exception) -> str:
+    return f"HTTP {err.code}" if isinstance(err, HTTPError) else type(err).__name__
+
+
+def is_quota_error(err: Exception) -> bool:
+    return isinstance(err, HTTPError) and err.code in (403, 429)
 
 
 def search_candidate_channels(
@@ -370,10 +394,10 @@ def run_searches(searches: list[dict]) -> tuple[list[str], int]:
         try:
             found += search_candidate_channels(**params)
             succeeded += 1
-        except HTTPError as err:
+        except NETWORK_ERRORS as err:
             label = params.get("category_id") or params["query"]
-            print(f"UYARI: arama yapilamadi ({label}): HTTP {err.code}")
-            if err.code in (403, 429):
+            print(f"UYARI: arama yapilamadi ({label}): {describe_error(err)}")
+            if is_quota_error(err):
                 print("UYARI: gunluk arama siniri dolmus olabilir, kalan aramalar atlandi.")
                 break
     return list(dict.fromkeys(found)), succeeded
@@ -519,14 +543,15 @@ def evaluate_30d_longform_consistency(
 
 
 def tracked_channel_ids(conn: sqlite3.Connection, today: str) -> list[str]:
-    """Yakin zamanda listeye girmis kanallar, en son gorulenler once."""
+    """Yakin zamanda listeye girmis kanallar. Sinir asilirsa son skoru en dusuk olanlar duser."""
     since = (dt.date.fromisoformat(today) - dt.timedelta(days=TRACK_DAYS)).isoformat()
     rows = conn.execute(
         """
         SELECT channel_id FROM channel_snapshots
-        WHERE run_date >= ?
-        GROUP BY channel_id
-        ORDER BY MAX(run_date) DESC, MAX(id) DESC
+        WHERE id IN (
+            SELECT MAX(id) FROM channel_snapshots WHERE run_date >= ? GROUP BY channel_id
+        )
+        ORDER BY consistency_score DESC, id DESC
         LIMIT ?
         """,
         (since, MAX_TRACKED),
@@ -642,7 +667,9 @@ def write_latest_json(results: dict[str, list[dict]], today: str) -> str:
     return json_path
 
 
-def send_gmail_report(results: dict[str, list[dict]], csv_paths: list[str], today: str) -> None:
+def send_gmail_report(
+    results: dict[str, list[dict]], csv_paths: list[str], today: str, warning: str = ""
+) -> None:
     if not (GMAIL_SENDER and GMAIL_APP_PASSWORD and GMAIL_RECEIVER):
         print("Gmail secrets eksik, e-posta atlandi.")
         return
@@ -651,6 +678,8 @@ def send_gmail_report(results: dict[str, list[dict]], csv_paths: list[str], toda
         f"YouTube Radar (Tutarli Global Faceless - <=20K Sub, 8-60dk, 30g >=2 uzun) - {today}",
         "",
     ]
+    if warning:
+        lines += [f"UYARI: {warning}", ""]
     # Ilk 10'a giremeyen isaretli kanallar da gorunsun diye once ozet
     all_rows = [r for rows in results.values() for r in rows]
     for heading, key in (("HIZLI BÜYÜYEN KANALLAR", "is_growing"), ("YENİ KANALLAR", "is_new")):
@@ -743,7 +772,9 @@ def main() -> None:
 
     rows = []
     face_dropped = 0
-    for cid in micro_cids:
+    failed_in_a_row = 0
+    warning = ""
+    for position, cid in enumerate(micro_cids):
         prof = profiles[cid]
         try:
             metrics = evaluate_30d_longform_consistency(
@@ -751,12 +782,21 @@ def main() -> None:
                 subscribers=prof["subscribers"],
                 cutoff_utc=cutoff_30d,
             )
-        except HTTPError as err:
-            # Videolarini kaldiran tek bir kanal butun raporu durdurmasin
-            if err.code != 404:
-                raise
-            print(f"Kanal atlandi (video listesi yok): {prof['title']}")
+        except NETWORK_ERRORS as err:
+            # Tek bir kanal butun raporu durdurmasin; 404: kanal videolarini kaldirmis
+            print(f"Kanal atlandi ({describe_error(err)}): {prof['title']}")
+            if isinstance(err, HTTPError) and err.code == 404:
+                continue
+            failed_in_a_row += 1
+            if failed_in_a_row >= MAX_FAILED_CHANNELS:
+                warning = (
+                    f"YouTube yanit vermedi ({describe_error(err)}), rapor eksik: "
+                    f"{len(micro_cids)} kanaldan {position + 1 - failed_in_a_row} tanesine bakildi."
+                )
+                print(f"UYARI: {warning}")
+                break
             continue
+        failed_in_a_row = 0
         if not metrics:
             continue
 
@@ -792,6 +832,10 @@ def main() -> None:
             ),
         )
 
+    if warning and not rows:
+        # Bos rapor, dunku iyi raporun uzerine yazilmasin
+        raise RuntimeError(warning)
+
     conn.commit()
     print(f"Listeye giren: {len(rows)}, yuzu gorundugu icin elenen: {face_dropped}")
     rows.sort(key=rank_key, reverse=True)
@@ -801,7 +845,7 @@ def main() -> None:
     write_latest_json(results, today)
     conn.close()
 
-    send_gmail_report(results, csv_paths, today)
+    send_gmail_report(results, csv_paths, today, warning)
     print(f"Tamamlandi ({today}).")
 
 
