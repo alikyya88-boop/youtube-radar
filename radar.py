@@ -1,17 +1,21 @@
 import csv
 import datetime as dt
+import importlib.util
+import io
 import json
 import os
+import random
 import re
 import smtplib
 import sqlite3
 import unicodedata
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from email import encoders
 from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
@@ -29,24 +33,24 @@ MAX_SUBSCRIBERS = 20_000
 MIN_LONGFORM_SEC = 480  # 8 dakika
 MAX_LONGFORM_SEC = 3600  # 60 dakika, daha uzun videolar sayilmaz
 RECENT_DAYS = 30
-SEARCH_WINDOW_DAYS = 90
 
 # Tutarlilik (tek videoda patlama degil, oturmus format)
 MIN_RECENT_LONG_VIDEOS = 2          # Son 30 gunde en az 2 uzun (8-60 dk) video
 MIN_MEDIAN_RECENT_VIEWS = 2_000     # Son 30 gundeki uzun videolarin medyan izlenmesi
 MIN_SECOND_BEST_VIEWS = 1_500       # En iyi 2. uzun videonun tabani (tek hit eleme)
 MIN_SECOND_TO_BEST_RATIO = 0.15     # 2. video, en iyi videonun en az %15'i kadar izlenmeli
-MAX_CHANNEL_CHECKS_PER_SCOPE = 150  # Kota korumasi (kanal basina ~2 birim, gunluk kota 10.000)
 
 # Daha once bulunan kanallar, aramada cikmasalar da her gun yeniden kontrol edilir
 TRACK_DAYS = 60                     # Bu kadar gundur kritere uymayan kanal takipten duser
-MAX_TRACKED_PER_SCOPE = 300         # Kota korumasi (kanal basina ~2 birim)
+MAX_TRACKED = 600                   # Kota korumasi (kanal basina ~2 birim)
 
 # "Hizli buyuyor" isareti: abone artisi, radar.db'deki eski kayitlarla karsilastirilir
 GROWTH_WINDOW_DAYS = 14             # En fazla bu kadar eski kayda bakilir
 GROWTH_MIN_DAYS = 2                 # Daha kisa arada yuzde guvenilir degil
 GROWTH_MIN_WEEKLY_PCT = 15.0        # Haftalik hiza cevrilmis abone artisi
 GROWTH_MIN_NEW_SUBS = 25            # Cok kucuk kanallarda yaniltici yuzdeyi eler
+
+MAX_SUMMARY_ROWS = 30               # E-posta ozetindeki en fazla kanal
 
 # YouTube aramasi: medium = 4-20 dk, long = 20 dk ustu
 SEARCH_DURATIONS = ("medium", "long")
@@ -62,47 +66,42 @@ BLOCKED_EXACT_NAMES = {
     "frontline", "nova", "ted-ed", "oversimplified", "vox", "vice", "history",
 }
 
-SCOPES = {
-    "faceless_doc_CONSISTENT": {
-        "regionCode": "US",
-        "relevanceLanguage": "en",
-        "order": "relevance",
-        "queries": [
-            "dark history documentary explained",
-            "case study mystery explained",
-            "animated documentary full",
-            "iceberg explained",
-        ],
-        "max_results_per_query": 25,
-    },
-    "faceless_science_CONSISTENT": {
-        "regionCode": "US",
-        "relevanceLanguage": "en",
-        "order": "relevance",
-        "queries": [
-            "3d simulation explained",
-            "physics paradox explained",
-            "space visualization documentary",
-            "how it works 3d animation",
-        ],
-        "max_results_per_query": 25,
-    },
+# Konudan bagimsiz kesif: arama cumlesi yerine YouTube kategorileri taranir.
+# Her arama, son haftalardan rastgele secilen kisa bir zaman dilimindeki en cok izlenen
+# videolari ister. Dilim kisa oldugu icin buyuk kanallar listeyi doldurmaz, kucukler de gorunur.
+# YouTube gunde en fazla 100 aramaya izin veriyor; bir calistirma 50 arama yapar.
+DISCOVERY_SCOPE = "genel_KESIF"
+DISCOVERY_CATEGORIES = {
+    "1": "Film ve animasyon", "2": "Otomobil", "10": "Muzik", "15": "Hayvanlar",
+    "17": "Spor", "19": "Seyahat", "22": "Insanlar ve bloglar", "23": "Komedi",
+    "24": "Eglence", "25": "Haber", "26": "Nasil yapilir", "27": "Egitim",
+    "28": "Bilim ve teknoloji",
 }
+DISCOVERY_CROWDED = ("22", "24", "27", "28")  # En kalabalik kategoriler fazladan taranir
+DISCOVERY_CROWDED_EXTRA = 3                  # Bu kategoriler icin fazladan dilim sayisi
+DISCOVERY_QUERY = "the|how|why"              # Konu degil dil icin: Ingilizce sonuclari one cikarir
+DISCOVERY_WINDOW_HOURS = 2
+DISCOVERY_MIN_AGE_DAYS = 2                   # Daha yeni videolar henuz izlenme toplamamistir
+DISCOVERY_MAX_AGE_DAYS = 28
+DISCOVERY_MAX_CHECKS = 1200                  # Kota korumasi (kanal basina ~2 birim)
 
-FACELESS_POSITIVE = (
-    "explained", "animated", "animation", "3d", "simulation",
-    "history", "mystery", "psychology", "documentary",
-    "visualized", "case study", "case file", "unsolved", "iceberg",
-)
+GAMING_CATEGORY_ID = "20"
 
-FACELESS_NEGATIVE = (
-    "vlog", "grwm", "mukbang", "facecam", "reaction", "podcast",
-    "unboxing", "haul", "live stream", "get ready with me",
-    "#shorts", "#short", "shorts",
-)
+# Yuz kontrolu: YouTube'un her videodan otomatik aldigi 3 kareye bakilir. Ayni kisi, bakilan
+# videolarin yarisindan fazlasinda gorunuyorsa kanalin sunucusu sayilir ve kanal elenir.
+# Belgesellerdeki her videoda degisen fotograflar ve oyuncular bu yuzden kanali eletmez.
+FACE_CHECK_VIDEOS = 8
+FACE_FRAMES = ("hq1", "hq2", "hq3")
+FACE_MIN_SCORE = 0.1
+FACE_SAME_PERSON_DISTANCE = 0.5
+FACE_HOST_SHARE = 0.5                # Bundan fazlasi: yuzunu gosteren kanal
+FACE_DOUBT_SHARE = 0.35              # Bundan fazlasi: emin olunamadi, raporda isaretlenir
 
-# Yalnizca baslikta aranir: program/yazilim egitimi videolari
-TUTORIAL_TITLE_WORDS = ("tutorial",)
+# Dil etiketi olmayan videolarda Ingilizceyi tanimak icin sik kullanilan kelimeler
+ENGLISH_COMMON_WORDS = {
+    "the", "and", "of", "to", "in", "is", "for", "with", "this", "that",
+    "how", "why", "what", "you", "from", "was", "are", "it", "on", "we",
+}
 
 # Video basliginda ya da kanal adinda aranir: tam film yayinlayan kanallar
 FULL_MOVIE_PATTERN = re.compile(r"\bfull[\s-]+(?:length\s+)?(?:movies?|films?)\b", re.IGNORECASE)
@@ -178,16 +177,12 @@ def extract_pattern(title: str) -> str:
     return " ".join(tokens[:4]) if tokens else "faceless_format"
 
 
-def is_faceless_candidate(title: str, description: str = "") -> bool:
-    text = f"{title} {description}".lower()
-    if any(bad in text for bad in FACELESS_NEGATIVE):
-        return False
-    return any(good in text for good in FACELESS_POSITIVE)
-
-
-def is_tutorial(title: str) -> bool:
-    low = title.lower()
-    return any(word in low for word in TUTORIAL_TITLE_WORDS)
+def is_gaming_video(item: dict) -> bool:
+    """Kelimeye degil, YouTube'un kendi kategori ve konu etiketlerine bakar."""
+    if item.get("snippet", {}).get("categoryId") == GAMING_CATEGORY_ID:
+        return True
+    topics = item.get("topicDetails", {}).get("topicCategories", [])
+    return any(re.search(r"(?:^|[_-])games?(?:$|_)", t.rsplit("/", 1)[-1], re.IGNORECASE) for t in topics)
 
 
 def is_full_movie(title: str) -> bool:
@@ -201,7 +196,15 @@ def is_english_video(snippet: dict) -> bool:
     # Dil etiketi yoksa ya da yanlissa: basliktaki harflerin cogu Latin olmali
     letters = [ch for ch in snippet.get("title", "") if ch.isalpha()]
     latin = [ch for ch in letters if "LATIN" in unicodedata.name(ch, "")]
-    return len(latin) >= 0.8 * len(letters)
+    if len(latin) < 0.8 * len(letters):
+        return False
+    if lang:
+        return True
+    text = f"{snippet.get('title', '')} {snippet.get('description', '')}".lower()
+    words = re.findall(r"[^\W\d_]+", re.sub(r"https?://\S+", " ", text))[:200]
+    if len(words) < 8:
+        return True  # Karar vermeye yetecek metin yok
+    return sum(w in ENGLISH_COMMON_WORDS for w in words) >= 0.08 * len(words)
 
 
 def is_blocked_channel(channel_title: str) -> bool:
@@ -209,6 +212,68 @@ def is_blocked_channel(channel_title: str) -> bool:
     if low in BLOCKED_EXACT_NAMES or is_full_movie(low):
         return True
     return any(re.search(rf"\b{re.escape(b)}\b", low) for b in BLOCKED_BRANDS)
+
+
+class FaceChecker:
+    """Kanalin videolarinda tekrar tekrar gorunen gercek bir kisi var mi?"""
+
+    def __init__(self) -> None:
+        import dlib
+
+        package = importlib.util.find_spec("face_recognition_models")
+        models = os.path.join(package.submodule_search_locations[0], "models")
+        self.detector = dlib.get_frontal_face_detector()
+        self.landmarks = dlib.shape_predictor(
+            os.path.join(models, "shape_predictor_5_face_landmarks.dat")
+        )
+        self.encoder = dlib.face_recognition_model_v1(
+            os.path.join(models, "dlib_face_recognition_resnet_model_v1.dat")
+        )
+
+    def faces(self, jpeg: bytes) -> list:
+        import numpy as np
+        from PIL import Image
+
+        # Kucuk kareyi buyutmek, kosede kucuk duran yuzleri de buldurur
+        image = np.array(Image.open(io.BytesIO(jpeg)).convert("RGB").resize((960, 720)))
+        boxes, _, _ = self.detector.run(image, 0, FACE_MIN_SCORE)
+        return [
+            np.array(self.encoder.compute_face_descriptor(image, self.landmarks(image, box)))
+            for box in boxes
+        ]
+
+    def host_share(self, video_ids: list[str]) -> float | None:
+        """Ayni kisinin gorundugu videolarin orani; hic kare alinamazsa None."""
+        import numpy as np
+
+        jobs = [(vid, frame) for vid in video_ids for frame in FACE_FRAMES]
+        with ThreadPoolExecutor(8) as pool:
+            images = list(pool.map(lambda job: fetch_frame(*job), jobs))
+        checked = {vid for (vid, _), image in zip(jobs, images) if image}
+        if not checked:
+            return None
+        found = [
+            (vid, face)
+            for (vid, _), image in zip(jobs, images) if image
+            for face in self.faces(image)
+        ]
+        most = max(
+            (
+                len({v for v, other in found
+                     if np.linalg.norm(face - other) < FACE_SAME_PERSON_DISTANCE})
+                for _, face in found
+            ),
+            default=0,
+        )
+        return most / len(checked) if most >= 2 else 0.0
+
+
+def fetch_frame(video_id: str, frame: str) -> bytes | None:
+    try:
+        with urlopen(f"https://i.ytimg.com/vi/{video_id}/{frame}.jpg", timeout=20) as resp:
+            return resp.read()
+    except (URLError, TimeoutError):
+        return None
 
 
 def load_blocked_channel_ids(path: str = BLOCKLIST_PATH) -> set[str]:
@@ -245,6 +310,8 @@ def search_candidate_channels(
     max_results: int,
     published_after_iso: str,
     video_duration: str,
+    published_before_iso: str | None = None,
+    category_id: str | None = None,
 ) -> list[str]:
     data = yt_get_json(
         "search",
@@ -256,6 +323,8 @@ def search_candidate_channels(
             "videoDuration": video_duration,
             "order": order,
             "publishedAfter": published_after_iso,
+            "publishedBefore": published_before_iso,
+            "videoCategoryId": category_id,
             "regionCode": region_code,
             "relevanceLanguage": relevance_lang,
             "maxResults": max_results,
@@ -268,6 +337,46 @@ def search_candidate_channels(
         if cid and not is_blocked_channel(ctitle):
             cids.append(cid)
     return cids
+
+
+def discovery_searches(now: dt.datetime) -> list[dict]:
+    searches = []
+    for category_id in (*DISCOVERY_CATEGORIES, *DISCOVERY_CROWDED * DISCOVERY_CROWDED_EXTRA):
+        for duration in SEARCH_DURATIONS:
+            age_hours = random.uniform(DISCOVERY_MIN_AGE_DAYS * 24, DISCOVERY_MAX_AGE_DAYS * 24)
+            end = now - dt.timedelta(hours=age_hours)
+            start = end - dt.timedelta(hours=DISCOVERY_WINDOW_HOURS)
+            searches.append(
+                {
+                    "query": DISCOVERY_QUERY,
+                    "region_code": "US",
+                    "relevance_lang": "en",
+                    "order": "viewCount",
+                    "max_results": 50,
+                    "published_after_iso": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "published_before_iso": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "video_duration": duration,
+                    "category_id": category_id,
+                }
+            )
+    return searches
+
+
+def run_searches(searches: list[dict]) -> tuple[list[str], int]:
+    """Bulunan kanallar ve basarili arama sayisi. Arama hatasi raporu durdurmaz."""
+    found: list[str] = []
+    succeeded = 0
+    for params in searches:
+        try:
+            found += search_candidate_channels(**params)
+            succeeded += 1
+        except HTTPError as err:
+            label = params.get("category_id") or params["query"]
+            print(f"UYARI: arama yapilamadi ({label}): HTTP {err.code}")
+            if err.code in (403, 429):
+                print("UYARI: gunluk arama siniri dolmus olabilir, kalan aramalar atlandi.")
+                break
+    return list(dict.fromkeys(found)), succeeded
 
 
 def fetch_channel_profiles(channel_ids: list[str]) -> dict[str, dict]:
@@ -322,6 +431,7 @@ def evaluate_30d_longform_consistency(
         },
     )
     recent_ids = []
+    upload_ids = []
     for item in pl_data.get("items", []):
         cd = item.get("contentDetails", {})
         vid = cd.get("videoId")
@@ -332,6 +442,7 @@ def evaluate_30d_longform_consistency(
             pub_dt = dt.datetime.fromisoformat(pub_raw.replace("Z", "+00:00"))
         except Exception:
             continue
+        upload_ids.append(vid)
         if pub_dt >= cutoff_utc:
             recent_ids.append(vid)
 
@@ -339,13 +450,14 @@ def evaluate_30d_longform_consistency(
         return None
 
     long_videos = []
+    gaming_count = 0
     for i in range(0, len(recent_ids), 50):
         chunk = recent_ids[i:i + 50]
         v_data = yt_get_json(
             "videos",
             {
                 "key": YOUTUBE_API_KEY,
-                "part": "snippet,statistics,contentDetails",
+                "part": "snippet,statistics,contentDetails,topicDetails",
                 "id": ",".join(chunk),
             },
         )
@@ -355,10 +467,10 @@ def evaluate_30d_longform_consistency(
                 continue
             snippet = item.get("snippet", {})
             title = snippet.get("title", "")
-            desc = snippet.get("description", "")
-            if not is_english_video(snippet) or is_tutorial(title) or is_full_movie(title):
+            if is_gaming_video(item):
+                gaming_count += 1
                 continue
-            if not is_faceless_candidate(title, desc):
+            if not is_english_video(snippet) or is_full_movie(title):
                 continue
             views = int(item.get("statistics", {}).get("viewCount", 0) or 0)
             long_videos.append(
@@ -370,7 +482,8 @@ def evaluate_30d_longform_consistency(
                 }
             )
 
-    if len(long_videos) < MIN_RECENT_LONG_VIDEOS:
+    # Agirlikli olarak oyun yayinlayan kanal, birkac baska videosu olsa da girmez
+    if len(long_videos) < MIN_RECENT_LONG_VIDEOS or gaming_count > len(long_videos):
         return None
 
     long_videos.sort(key=lambda x: x["views"], reverse=True)
@@ -398,21 +511,25 @@ def evaluate_30d_longform_consistency(
         "pattern": extract_pattern(top_video["title"]),
         "sample_title": top_video["title"],
         "sample_url": top_video["url"],
+        # Yuz kontrolune once sayilan videolar, yetmezse kanalin diger videolari girer
+        "face_video_ids": list(
+            dict.fromkeys([v["video_id"] for v in long_videos] + upload_ids)
+        )[:FACE_CHECK_VIDEOS],
     }
 
 
-def tracked_channel_ids(conn: sqlite3.Connection, scope_key: str, today: str) -> list[str]:
-    """Bu konuda yakin zamanda listeye girmis kanallar, en son gorulenler once."""
+def tracked_channel_ids(conn: sqlite3.Connection, today: str) -> list[str]:
+    """Yakin zamanda listeye girmis kanallar, en son gorulenler once."""
     since = (dt.date.fromisoformat(today) - dt.timedelta(days=TRACK_DAYS)).isoformat()
     rows = conn.execute(
         """
         SELECT channel_id FROM channel_snapshots
-        WHERE scope_key = ? AND run_date >= ?
+        WHERE run_date >= ?
         GROUP BY channel_id
         ORDER BY MAX(run_date) DESC, MAX(id) DESC
         LIMIT ?
         """,
-        (scope_key, since, MAX_TRACKED_PER_SCOPE),
+        (since, MAX_TRACKED),
     ).fetchall()
     return [row[0] for row in rows]
 
@@ -461,12 +578,19 @@ def channel_history(
     return history
 
 
+def rank_key(row: dict) -> tuple:
+    """Yuzunden emin olunamayanlar sona, digerleri skora gore."""
+    return (not row["possible_face"], row["consistency_score"], row["median_30d_views"])
+
+
 def channel_marks(row: dict) -> str:
     marks = []
     if row["is_new"]:
         marks.append("[YENİ]")
     if row["is_growing"]:
         marks.append(f"[HIZLI BÜYÜYOR: {row['growth_days']} günde +{row['subs_gained']} abone]")
+    if row["possible_face"]:
+        marks.append("[YÜZÜ KONTROL ET]")
     return " ".join(marks)
 
 
@@ -491,6 +615,7 @@ def write_scope_csv(scope_key: str, rows: list[dict]) -> str:
         "subs_gained",
         "growth_days",
         "weekly_growth_pct",
+        "possible_face",
     ]
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
@@ -530,13 +655,17 @@ def send_gmail_report(results: dict[str, list[dict]], csv_paths: list[str], toda
     all_rows = [r for rows in results.values() for r in rows]
     for heading, key in (("HIZLI BÜYÜYEN KANALLAR", "is_growing"), ("YENİ KANALLAR", "is_new")):
         marked = {r["channel_id"]: r for r in all_rows if r[key]}
+        ordered = sorted(marked.values(), key=rank_key, reverse=True)
         lines.append(f"*** {heading} ({len(marked)}) ***")
-        for r in marked.values():
+        for r in ordered[:MAX_SUMMARY_ROWS]:
             growth = f" | {r['growth_days']} günde +{r['subs_gained']} abone" if r["is_growing"] else ""
+            face = " [YÜZÜ KONTROL ET]" if r["possible_face"] else ""
             lines.append(
-                f"- {r['channel_title']} ({r['subscribers']} sub) | "
+                f"- {r['channel_title']}{face} ({r['subscribers']} sub) | "
                 f"Medyan:{r['median_30d_views']}{growth} -> {r['sample_url']}"
             )
+        if len(ordered) > MAX_SUMMARY_ROWS:
+            lines.append(f"... ve {len(ordered) - MAX_SUMMARY_ROWS} kanal daha (ekteki dosyalarda)")
         lines.append("")
 
     for scope_key, rows in results.items():
@@ -579,104 +708,95 @@ def main() -> None:
 
     now = dt.datetime.now(dt.timezone.utc)
     today = now.strftime("%Y-%m-%d")
-    published_after_iso = (now - dt.timedelta(days=SEARCH_WINDOW_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
     cutoff_30d = now - dt.timedelta(days=RECENT_DAYS)
 
+    face_checker = FaceChecker()
     conn = sqlite3.connect(DB_PATH)
     init_db(conn)
 
     blocked_ids = load_blocked_channel_ids()
     print(f"Engellenen kanal sayisi: {len(blocked_ids)}")
 
-    results: dict[str, list[dict]] = {}
-    csv_paths: list[str] = []
+    searches = discovery_searches(now)
+    candidate_cids, succeeded = run_searches(searches)
+    if not succeeded:
+        raise RuntimeError("Hicbir arama yapilamadi; API anahtarini ve gunluk siniri kontrol et.")
 
-    for scope_key, cfg in SCOPES.items():
-        candidate_cids = []
-        seen_cids = set()
+    tracked = set(tracked_channel_ids(conn, today))
+    # Engel hem aramadan gelenlere hem takiptekilere uygulanir
+    profiles = fetch_channel_profiles(
+        [cid for cid in candidate_cids + sorted(tracked) if cid not in blocked_ids]
+    )
+    small_cids = [
+        cid for cid, p in profiles.items()
+        if 0 <= p["subscribers"] <= MAX_SUBSCRIBERS
+    ]
+    # Takiptekiler sinira takilmaz, sinir yalnizca aramadan gelen yeni adaylar icindir
+    tracked_cids = [cid for cid in small_cids if cid in tracked]
+    search_cids = [cid for cid in small_cids if cid not in tracked]
+    micro_cids = tracked_cids + search_cids[:DISCOVERY_MAX_CHECKS]
 
-        for q in cfg["queries"]:
-            for duration in SEARCH_DURATIONS:
-                cids = search_candidate_channels(
-                    query=q,
-                    region_code=cfg["regionCode"],
-                    relevance_lang=cfg["relevanceLanguage"],
-                    order=cfg["order"],
-                    max_results=cfg["max_results_per_query"],
-                    published_after_iso=published_after_iso,
-                    video_duration=duration,
-                )
-                for cid in cids:
-                    if cid not in seen_cids:
-                        seen_cids.add(cid)
-                        candidate_cids.append(cid)
+    print(
+        f"Arama: {succeeded}/{len(searches)}, Aday kanal: {len(profiles)}, "
+        f"<=20K kontrol edilen: {len(micro_cids)} (takipteki: {len(tracked_cids)})"
+    )
 
-        tracked = set(tracked_channel_ids(conn, scope_key, today))
-        # Engel hem aramadan gelenlere hem takiptekilere uygulanir
-        profiles = fetch_channel_profiles(
-            [cid for cid in candidate_cids + sorted(tracked) if cid not in blocked_ids]
-        )
-        small_cids = [
-            cid for cid, p in profiles.items()
-            if 0 <= p["subscribers"] <= MAX_SUBSCRIBERS
-        ]
-        # Takiptekiler sinira takilmaz, sinir yalnizca aramadan gelen yeni adaylar icindir
-        tracked_cids = [cid for cid in small_cids if cid in tracked]
-        search_cids = [cid for cid in small_cids if cid not in tracked]
-        micro_cids = tracked_cids + search_cids[:MAX_CHANNEL_CHECKS_PER_SCOPE]
-
-        print(
-            f"[{scope_key}] Aday kanal: {len(profiles)}, <=20K kontrol edilen: {len(micro_cids)} "
-            f"(takipteki: {len(tracked_cids)})"
-        )
-
-        rows = []
-        for cid in micro_cids:
-            prof = profiles[cid]
-            try:
-                metrics = evaluate_30d_longform_consistency(
-                    uploads_playlist_id=prof["uploads_playlist"],
-                    subscribers=prof["subscribers"],
-                    cutoff_utc=cutoff_30d,
-                )
-            except HTTPError as err:
-                # Videolarini kaldiran tek bir kanal butun raporu durdurmasin
-                if err.code != 404:
-                    raise
-                print(f"Kanal atlandi (video listesi yok): {prof['title']}")
-                continue
-            if not metrics:
-                continue
-
-            row = {
-                "channel_id": cid,
-                "channel_title": prof["title"],
-                "subscribers": prof["subscribers"],
-                **metrics,
-                **channel_history(conn, cid, prof["subscribers"], today),
-            }
-            rows.append(row)
-
-            conn.execute(
-                """
-                INSERT INTO channel_snapshots (
-                    run_date, scope_key, channel_id, channel_title, subscribers,
-                    recent_30d_long_count, median_30d_views, second_best_30d_views,
-                    max_30d_views, consistency_score, pattern, sample_title, sample_url
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    today, scope_key, cid, row["channel_title"], row["subscribers"],
-                    row["recent_30d_long_count"], row["median_30d_views"],
-                    row["second_best_30d_views"], row["max_30d_views"],
-                    row["consistency_score"], row["pattern"], row["sample_title"], row["sample_url"],
-                ),
+    rows = []
+    face_dropped = 0
+    for cid in micro_cids:
+        prof = profiles[cid]
+        try:
+            metrics = evaluate_30d_longform_consistency(
+                uploads_playlist_id=prof["uploads_playlist"],
+                subscribers=prof["subscribers"],
+                cutoff_utc=cutoff_30d,
             )
+        except HTTPError as err:
+            # Videolarini kaldiran tek bir kanal butun raporu durdurmasin
+            if err.code != 404:
+                raise
+            print(f"Kanal atlandi (video listesi yok): {prof['title']}")
+            continue
+        if not metrics:
+            continue
 
-        conn.commit()
-        rows.sort(key=lambda r: (r["consistency_score"], r["median_30d_views"]), reverse=True)
-        results[scope_key] = rows
-        csv_paths.append(write_scope_csv(scope_key, rows))
+        host_share = face_checker.host_share(metrics.pop("face_video_ids"))
+        if host_share is not None and host_share > FACE_HOST_SHARE:
+            face_dropped += 1
+            print(f"Yuzunu gosteren kanal elendi: {prof['title']} (%{host_share * 100:.0f})")
+            continue
+
+        row = {
+            "channel_id": cid,
+            "channel_title": prof["title"],
+            "subscribers": prof["subscribers"],
+            **metrics,
+            "possible_face": host_share is None or host_share > FACE_DOUBT_SHARE,
+            **channel_history(conn, cid, prof["subscribers"], today),
+        }
+        rows.append(row)
+
+        conn.execute(
+            """
+            INSERT INTO channel_snapshots (
+                run_date, scope_key, channel_id, channel_title, subscribers,
+                recent_30d_long_count, median_30d_views, second_best_30d_views,
+                max_30d_views, consistency_score, pattern, sample_title, sample_url
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                today, DISCOVERY_SCOPE, cid, row["channel_title"], row["subscribers"],
+                row["recent_30d_long_count"], row["median_30d_views"],
+                row["second_best_30d_views"], row["max_30d_views"],
+                row["consistency_score"], row["pattern"], row["sample_title"], row["sample_url"],
+            ),
+        )
+
+    conn.commit()
+    print(f"Listeye giren: {len(rows)}, yuzu gorundugu icin elenen: {face_dropped}")
+    rows.sort(key=rank_key, reverse=True)
+    results = {DISCOVERY_SCOPE: rows}
+    csv_paths = [write_scope_csv(DISCOVERY_SCOPE, rows)]
 
     write_latest_json(results, today)
     conn.close()
