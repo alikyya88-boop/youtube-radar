@@ -29,6 +29,7 @@ GMAIL_RECEIVER = os.environ.get("GMAIL_RECEIVER", "").strip()
 DB_PATH = "radar.db"
 REPORTS_DIR = "reports"
 BLOCKLIST_PATH = "engellenen_kanallar.txt"  # Begenilmeyen, bir daha gosterilmeyecek kanallar
+FACE_DECISIONS_PATH = "yuz_kararlari.txt"   # Karelerine bakilip yuzlu/yuzsuz denmis kanallar
 
 # Temel kriterler
 MAX_SUBSCRIBERS = 20_000
@@ -99,12 +100,17 @@ GAMING_CATEGORY_ID = "20"
 # Yuz kontrolu: YouTube'un her videodan otomatik aldigi 3 kareye bakilir. Ayni kisi, bakilan
 # videolarin yarisindan fazlasinda gorunuyorsa kanalin sunucusu sayilir ve kanal elenir.
 # Belgesellerdeki her videoda degisen fotograflar ve oyuncular bu yuzden kanali eletmez.
+# Robot yalnizca acik olanlari eler. Kalan kanallar, karelerine bakilip yuz_kararlari.txt
+# dosyasina "yuzsuz" yazilana kadar listeye ve e-postaya girmez, raporda "yuz_bekleyen" olarak durur.
 FACE_CHECK_VIDEOS = 8
 FACE_FRAMES = ("hq1", "hq2", "hq3")
 FACE_MIN_SCORE = 0.1
 FACE_SAME_PERSON_DISTANCE = 0.5
 FACE_HOST_SHARE = 0.5                # Bundan fazlasi: yuzunu gosteren kanal
-FACE_DOUBT_SHARE = 0.35              # Bundan fazlasi: emin olunamadi, raporda isaretlenir
+# Sayilan uzun videolar az olunca geri kalan yeri sunucusuz Shorts videolari doldurabilir;
+# bu yuzden uzun videolara ayrica kendi iclerinde de bakilir.
+FACE_LONG_HOST_SHARE = 0.6
+FACE_LONG_MIN_VIDEOS = 3
 
 # Dil etiketi olmayan videolarda Ingilizceyi tanimak icin sik kullanilan kelimeler
 ENGLISH_COMMON_WORDS = {
@@ -251,30 +257,34 @@ class FaceChecker:
             for box in boxes
         ]
 
-    def host_share(self, video_ids: list[str]) -> float | None:
-        """Ayni kisinin gorundugu videolarin orani; hic kare alinamazsa None."""
+    def shows_host(self, video_ids: list[str], long_count: int) -> bool:
+        """Ayni kisi videolarin cogunda gorunuyor mu? Ilk long_count video, sayilan uzun videolardir."""
         import numpy as np
 
         jobs = [(vid, frame) for vid in video_ids for frame in FACE_FRAMES]
         with ThreadPoolExecutor(8) as pool:
             images = list(pool.map(lambda job: fetch_frame(*job), jobs))
         checked = {vid for (vid, _), image in zip(jobs, images) if image}
-        if not checked:
-            return None
         found = [
             (vid, face)
             for (vid, _), image in zip(jobs, images) if image
             for face in self.faces(image)
         ]
-        most = max(
-            (
-                len({v for v, other in found
-                     if np.linalg.norm(face - other) < FACE_SAME_PERSON_DISTANCE})
-                for _, face in found
-            ),
-            default=0,
-        )
-        return most / len(checked) if most >= 2 else 0.0
+        long_ids = set(video_ids[:long_count])
+        for _, face in found:
+            seen_in = {
+                vid for vid, other in found
+                if np.linalg.norm(face - other) < FACE_SAME_PERSON_DISTANCE
+            }
+            if len(seen_in) >= 2 and len(seen_in) > len(checked) * FACE_HOST_SHARE:
+                return True
+            seen_in &= long_ids
+            if (
+                len(seen_in) >= FACE_LONG_MIN_VIDEOS
+                and len(seen_in) > len(checked & long_ids) * FACE_LONG_HOST_SHARE
+            ):
+                return True
+        return False
 
 
 def fetch_frame(video_id: str, frame: str) -> bytes | None:
@@ -302,6 +312,31 @@ def load_blocked_channel_ids(path: str = BLOCKLIST_PATH) -> set[str]:
             else:
                 print(f"UYARI: {path} satir {number} gecersiz kanal kimligi, atlandi: {line}")
     return blocked
+
+
+def load_face_decisions(path: str = FACE_DECISIONS_PATH) -> dict[str, tuple[bool, str]]:
+    """Kanal kimligi -> (yuzunu gosteriyor mu, karar gunu ya da "").
+
+    Satir: "UC... yuzsuz 2026-12-24 kanal adi". Tarih, kanali ertesi e-postada yeni saydirir;
+    daha once listede gosterilmis kanallarda yazilmaz.
+    """
+    if not os.path.exists(path):
+        print(f"UYARI: {path} bulunamadi, butun kanallar yuz kontrolu bekleyecek.")
+        return {}
+    decisions = {}
+    with open(path, encoding="utf-8-sig") as f:
+        for number, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            match = re.match(
+                r"(UC[\w-]{22})\s+(yuzlu|yuzsuz)(?:\s+(\d{4}-\d{2}-\d{2}))?(?:\s|$)", line, re.ASCII
+            )
+            if match:
+                decisions[match[1]] = (match[2] == "yuzlu", match[3] or "")
+            else:
+                print(f"UYARI: {path} satir {number} okunamadi, atlandi: {line}")
+    return decisions
 
 
 def yt_get_json(endpoint: str, params: dict) -> dict:
@@ -559,6 +594,13 @@ def tracked_channel_ids(conn: sqlite3.Connection, today: str) -> list[str]:
     return [row[0] for row in rows]
 
 
+def previous_run_date(conn: sqlite3.Connection, today: str) -> str:
+    row = conn.execute(
+        "SELECT MAX(run_date) FROM channel_snapshots WHERE run_date < ?", (today,)
+    ).fetchone()
+    return row[0] or ""
+
+
 def channel_history(
     conn: sqlite3.Connection, channel_id: str, subscribers: int, today: str
 ) -> dict:
@@ -604,8 +646,7 @@ def channel_history(
 
 
 def rank_key(row: dict) -> tuple:
-    """Yuzunden emin olunamayanlar sona, digerleri skora gore."""
-    return (not row["possible_face"], row["consistency_score"], row["median_30d_views"])
+    return (row["consistency_score"], row["median_30d_views"])
 
 
 def channel_marks(row: dict) -> str:
@@ -614,8 +655,6 @@ def channel_marks(row: dict) -> str:
         marks.append("[YENİ]")
     if row["is_growing"]:
         marks.append(f"[HIZLI BÜYÜYOR: {row['growth_days']} günde +{row['subs_gained']} abone]")
-    if row["possible_face"]:
-        marks.append("[YÜZÜ KONTROL ET]")
     return " ".join(marks)
 
 
@@ -640,7 +679,6 @@ def write_scope_csv(scope_key: str, rows: list[dict]) -> str:
         "subs_gained",
         "growth_days",
         "weekly_growth_pct",
-        "possible_face",
     ]
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
@@ -650,7 +688,7 @@ def write_scope_csv(scope_key: str, rows: list[dict]) -> str:
     return csv_path
 
 
-def write_latest_json(results: dict[str, list[dict]], today: str) -> str:
+def write_latest_json(results: dict[str, list[dict]], pending: list[dict], today: str) -> str:
     os.makedirs(REPORTS_DIR, exist_ok=True)
     json_path = os.path.join(REPORTS_DIR, "latest.json")
     payload = {
@@ -661,6 +699,7 @@ def write_latest_json(results: dict[str, list[dict]], today: str) -> str:
         "max_longform_sec": MAX_LONGFORM_SEC,
         "min_recent_long_videos": MIN_RECENT_LONG_VIDEOS,
         "scopes": results,
+        "yuz_bekleyen": pending,
     }
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -668,7 +707,11 @@ def write_latest_json(results: dict[str, list[dict]], today: str) -> str:
 
 
 def send_gmail_report(
-    results: dict[str, list[dict]], csv_paths: list[str], today: str, warning: str = ""
+    results: dict[str, list[dict]],
+    pending_count: int,
+    csv_paths: list[str],
+    today: str,
+    warning: str = "",
 ) -> None:
     if not (GMAIL_SENDER and GMAIL_APP_PASSWORD and GMAIL_RECEIVER):
         print("Gmail secrets eksik, e-posta atlandi.")
@@ -680,6 +723,12 @@ def send_gmail_report(
     ]
     if warning:
         lines += [f"UYARI: {warning}", ""]
+    if pending_count:
+        lines += [
+            f"{pending_count} kanalin yuz kontrolu suruyor. "
+            "Yuzunu gostermeyenler kontrolden sonra listeye girer.",
+            "",
+        ]
     # Ilk 10'a giremeyen isaretli kanallar da gorunsun diye once ozet
     all_rows = [r for rows in results.values() for r in rows]
     for heading, key in (("HIZLI BÜYÜYEN KANALLAR", "is_growing"), ("YENİ KANALLAR", "is_new")):
@@ -688,9 +737,8 @@ def send_gmail_report(
         lines.append(f"*** {heading} ({len(marked)}) ***")
         for r in ordered[:MAX_SUMMARY_ROWS]:
             growth = f" | {r['growth_days']} günde +{r['subs_gained']} abone" if r["is_growing"] else ""
-            face = " [YÜZÜ KONTROL ET]" if r["possible_face"] else ""
             lines.append(
-                f"- {r['channel_title']}{face} ({r['subscribers']} sub) | "
+                f"- {r['channel_title']} ({r['subscribers']} sub) | "
                 f"Medyan:{r['median_30d_views']}{growth} -> {r['sample_url']}"
             )
         if len(ordered) > MAX_SUMMARY_ROWS:
@@ -745,6 +793,9 @@ def main() -> None:
 
     blocked_ids = load_blocked_channel_ids()
     print(f"Engellenen kanal sayisi: {len(blocked_ids)}")
+    decisions = load_face_decisions()
+    hidden_ids = blocked_ids | {cid for cid, (has_face, _) in decisions.items() if has_face}
+    last_run = previous_run_date(conn, today)
 
     searches = discovery_searches(now)
     candidate_cids, succeeded = run_searches(searches)
@@ -752,9 +803,9 @@ def main() -> None:
         raise RuntimeError("Hicbir arama yapilamadi; API anahtarini ve gunluk siniri kontrol et.")
 
     tracked = set(tracked_channel_ids(conn, today))
-    # Engel hem aramadan gelenlere hem takiptekilere uygulanir
+    # Engel ve "yuzlu" karari hem aramadan gelenlere hem takiptekilere uygulanir
     profiles = fetch_channel_profiles(
-        [cid for cid in candidate_cids + sorted(tracked) if cid not in blocked_ids]
+        [cid for cid in candidate_cids + sorted(tracked) if cid not in hidden_ids]
     )
     small_cids = [
         cid for cid, p in profiles.items()
@@ -771,6 +822,7 @@ def main() -> None:
     )
 
     rows = []
+    pending = []
     face_dropped = 0
     failed_in_a_row = 0
     warning = ""
@@ -800,10 +852,13 @@ def main() -> None:
         if not metrics:
             continue
 
-        host_share = face_checker.host_share(metrics.pop("face_video_ids"))
-        if host_share is not None and host_share > FACE_HOST_SHARE:
+        face_video_ids = metrics.pop("face_video_ids")
+        decided = cid in decisions
+        if not decided and face_checker.shows_host(
+            face_video_ids, metrics["recent_30d_long_count"]
+        ):
             face_dropped += 1
-            print(f"Yuzunu gosteren kanal elendi: {prof['title']} (%{host_share * 100:.0f})")
+            print(f"Yuzunu gosteren kanal elendi: {prof['title']}")
             continue
 
         row = {
@@ -811,10 +866,15 @@ def main() -> None:
             "channel_title": prof["title"],
             "subscribers": prof["subscribers"],
             **metrics,
-            "possible_face": host_share is None or host_share > FACE_DOUBT_SHARE,
             **channel_history(conn, cid, prof["subscribers"], today),
         }
-        rows.append(row)
+        if decided:
+            # Karari son calismada ya da sonrasinda verilen kanal e-postada ilk kez bugun gorunur
+            if last_run and decisions[cid][1] >= last_run:
+                row["is_new"] = True
+            rows.append(row)
+        else:
+            pending.append({**row, "face_video_ids": face_video_ids})
 
         conn.execute(
             """
@@ -832,20 +892,24 @@ def main() -> None:
             ),
         )
 
-    if warning and not rows:
+    if warning and not rows and not pending:
         # Bos rapor, dunku iyi raporun uzerine yazilmasin
         raise RuntimeError(warning)
 
     conn.commit()
-    print(f"Listeye giren: {len(rows)}, yuzu gorundugu icin elenen: {face_dropped}")
+    print(
+        f"Listeye giren: {len(rows)}, yuz kontrolu bekleyen: {len(pending)}, "
+        f"yuzu gorundugu icin elenen: {face_dropped}"
+    )
     rows.sort(key=rank_key, reverse=True)
+    pending.sort(key=rank_key, reverse=True)
     results = {DISCOVERY_SCOPE: rows}
     csv_paths = [write_scope_csv(DISCOVERY_SCOPE, rows)]
 
-    write_latest_json(results, today)
+    write_latest_json(results, pending, today)
     conn.close()
 
-    send_gmail_report(results, csv_paths, today, warning)
+    send_gmail_report(results, len(pending), csv_paths, today, warning)
     print(f"Tamamlandi ({today}).")
 
 
