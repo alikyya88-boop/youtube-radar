@@ -26,6 +26,7 @@ GMAIL_RECEIVER = os.environ.get("GMAIL_RECEIVER", "").strip()
 
 DB_PATH = "radar.db"
 REPORTS_DIR = "reports"
+BLOCKLIST_PATH = "engellenen_kanallar.txt"  # Begenilmeyen, bir daha gosterilmeyecek kanallar
 
 # Temel kriterler
 MAX_SUBSCRIBERS = 20_000
@@ -273,6 +274,25 @@ def fetch_frame(video_id: str, frame: str) -> bytes | None:
             return resp.read()
     except (URLError, TimeoutError):
         return None
+
+
+def load_blocked_channel_ids(path: str = BLOCKLIST_PATH) -> set[str]:
+    """Engel listesindeki kanal kimlikleri. Satir: "UC... kanal adi", # ile baslayan satir nottur."""
+    if not os.path.exists(path):
+        print(f"UYARI: {path} bulunamadi, engel listesi bos sayildi.")
+        return set()
+    blocked = set()
+    with open(path, encoding="utf-8-sig") as f:
+        for number, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            channel_id = line.split()[0]
+            if re.fullmatch(r"UC[\w-]{22}", channel_id, re.ASCII):
+                blocked.add(channel_id)
+            else:
+                print(f"UYARI: {path} satir {number} gecersiz kanal kimligi, atlandi: {line}")
+    return blocked
 
 
 def yt_get_json(endpoint: str, params: dict) -> dict:
@@ -694,13 +714,19 @@ def main() -> None:
     conn = sqlite3.connect(DB_PATH)
     init_db(conn)
 
+    blocked_ids = load_blocked_channel_ids()
+    print(f"Engellenen kanal sayisi: {len(blocked_ids)}")
+
     searches = discovery_searches(now)
     candidate_cids, succeeded = run_searches(searches)
     if not succeeded:
         raise RuntimeError("Hicbir arama yapilamadi; API anahtarini ve gunluk siniri kontrol et.")
 
     tracked = set(tracked_channel_ids(conn, today))
-    profiles = fetch_channel_profiles(candidate_cids + sorted(tracked))
+    # Engel hem aramadan gelenlere hem takiptekilere uygulanir
+    profiles = fetch_channel_profiles(
+        [cid for cid in candidate_cids + sorted(tracked) if cid not in blocked_ids]
+    )
     small_cids = [
         cid for cid, p in profiles.items()
         if 0 <= p["subscribers"] <= MAX_SUBSCRIBERS
