@@ -791,7 +791,7 @@ def main() -> None:
             if failed_in_a_row >= MAX_FAILED_CHANNELS:
                 warning = (
                     f"YouTube yanit vermedi ({describe_error(err)}), rapor eksik: "
-                    f"{len(micro_cids)} kanaldan {position} tanesine bakildi."
+                    f"{len(micro_cids)} kanaldan {position + 1 - failed_in_a_row} tanesine bakildi."
                 )
                 print(f"UYARI: {warning}")
                 break
