@@ -96,6 +96,7 @@ DISCOVERY_MAX_AGE_DAYS = 28
 DISCOVERY_MAX_CHECKS = 1200                  # Kota korumasi (kanal basina ~2 birim)
 
 GAMING_CATEGORY_ID = "20"
+KNOWLEDGE_TOPIC = "Knowledge"
 
 # Kanalin "Videolar" sekmesi. Tum yuklemeler listesi (UU...) Shorts videolarini ve canli yayin
 # kayitlarini da icerir; dikey canli yayin yapan Shorts kanallari bu yuzden listeye giriyordu.
@@ -204,11 +205,17 @@ def is_horizontal(item: dict) -> bool:
 
 
 def is_gaming_video(item: dict) -> bool:
-    """Kelimeye degil, YouTube'un kendi kategori ve konu etiketlerine bakar."""
+    """Kelimeye degil, YouTube'un kendi kategori ve konu etiketlerine bakar.
+
+    YouTube, savas haritali tarih videolarina da "strateji oyunu" etiketi koyabiliyor. Bu yuzden
+    "bilgi" etiketi de tasiyan video, oyun kategorisinde degilse oyun sayilmaz.
+    """
     if item.get("snippet", {}).get("categoryId") == GAMING_CATEGORY_ID:
         return True
-    topics = item.get("topicDetails", {}).get("topicCategories", [])
-    return any(re.search(r"(?:^|[_-])games?(?:$|_)", t.rsplit("/", 1)[-1], re.IGNORECASE) for t in topics)
+    topics = [t.rsplit("/", 1)[-1] for t in item.get("topicDetails", {}).get("topicCategories", [])]
+    if KNOWLEDGE_TOPIC in topics:
+        return False
+    return any(re.search(r"(?:^|[_-])games?(?:$|_)", t, re.IGNORECASE) for t in topics)
 
 
 def is_full_movie(title: str) -> bool:
