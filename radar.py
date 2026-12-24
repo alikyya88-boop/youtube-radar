@@ -32,7 +32,7 @@ BLOCKLIST_PATH = "engellenen_kanallar.txt"  # Begenilmeyen, bir daha gosterilmey
 FACE_DECISIONS_PATH = "yuz_kararlari.txt"   # Karelerine bakilip yuzlu/yuzsuz denmis kanallar
 
 # Temel kriterler
-MAX_SUBSCRIBERS = 100_000
+MAX_SUBSCRIBERS = 20_000
 MIN_LONGFORM_SEC = 480  # 8 dakika
 MAX_LONGFORM_SEC = 3600  # 60 dakika, daha uzun videolar sayilmaz
 RECENT_DAYS = 30
