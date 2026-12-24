@@ -43,6 +43,7 @@ MIN_MEDIAN_RECENT_VIEWS = 2_000     # Son 30 gundeki uzun videolarin medyan izle
 MIN_SECOND_BEST_VIEWS = 1_500       # En iyi 2. uzun videonun tabani (tek hit eleme)
 MIN_SECOND_TO_BEST_RATIO = 0.15     # 2. video, en iyi videonun en az %15'i kadar izlenmeli
 STRONG_SECOND_VIEWS = 20_000        # 2. video bu kadar izlendiyse oran kurali uygulanmaz
+FRESH_VIDEO_DAYS = 2                # Bundan yeni video, medyan sinirina ulasana kadar sayilmaz
 
 # Daha once bulunan kanallar, aramada cikmasalar da her gun yeniden kontrol edilir
 TRACK_DAYS = 60                     # Bu kadar gundur kritere uymayan kanal takipten duser
@@ -515,6 +516,8 @@ def evaluate_30d_longform_consistency(
         raise
     recent_ids = []
     upload_ids = []
+    fresh_ids = set()
+    fresh_since = cutoff_utc + dt.timedelta(days=RECENT_DAYS - FRESH_VIDEO_DAYS)
     for item in pl_data.get("items", []):
         cd = item.get("contentDetails", {})
         vid = cd.get("videoId")
@@ -528,6 +531,8 @@ def evaluate_30d_longform_consistency(
         upload_ids.append(vid)
         if pub_dt >= cutoff_utc:
             recent_ids.append(vid)
+        if pub_dt > fresh_since:
+            fresh_ids.add(vid)
 
     if len(recent_ids) < MIN_RECENT_LONG_VIDEOS:
         return None
@@ -569,6 +574,14 @@ def evaluate_30d_longform_consistency(
     # Agirlikli olarak oyun yayinlayan kanal, birkac baska videosu olsa da girmez
     if len(long_videos) < MIN_RECENT_LONG_VIDEOS or gaming_count > len(long_videos):
         return None
+
+    # Yeni yuklenen video henuz izlenme toplamamistir, iyi kanali o gun eletmesin
+    settled = [
+        v for v in long_videos
+        if v["video_id"] not in fresh_ids or v["views"] >= MIN_MEDIAN_RECENT_VIEWS
+    ]
+    if len(settled) >= MIN_RECENT_LONG_VIDEOS:
+        long_videos = settled
 
     long_videos.sort(key=lambda x: x["views"], reverse=True)
     views_list = [x["views"] for x in long_videos]
