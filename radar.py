@@ -42,6 +42,7 @@ MIN_RECENT_LONG_VIDEOS = 2          # Son 30 gunde en az 2 uzun (8-60 dk) video
 MIN_MEDIAN_RECENT_VIEWS = 2_000     # Son 30 gundeki uzun videolarin medyan izlenmesi
 MIN_SECOND_BEST_VIEWS = 1_500       # En iyi 2. uzun videonun tabani (tek hit eleme)
 MIN_SECOND_TO_BEST_RATIO = 0.15     # 2. video, en iyi videonun en az %15'i kadar izlenmeli
+STRONG_SECOND_VIEWS = 20_000        # 2. video bu kadar izlendiyse oran kurali uygulanmaz
 
 # Daha once bulunan kanallar, aramada cikmasalar da her gun yeniden kontrol edilir
 TRACK_DAYS = 60                     # Bu kadar gundur kritere uymayan kanal takipten duser
@@ -96,7 +97,7 @@ DISCOVERY_MAX_AGE_DAYS = 28
 DISCOVERY_MAX_CHECKS = 1200                  # Kota korumasi (kanal basina ~2 birim)
 
 GAMING_CATEGORY_ID = "20"
-KNOWLEDGE_TOPIC = "Knowledge"
+NON_GAMING_TOPICS = {"Knowledge", "Military"}
 
 # Kanalin "Videolar" sekmesi. Tum yuklemeler listesi (UU...) Shorts videolarini ve canli yayin
 # kayitlarini da icerir; dikey canli yayin yapan Shorts kanallari bu yuzden listeye giriyordu.
@@ -207,13 +208,13 @@ def is_horizontal(item: dict) -> bool:
 def is_gaming_video(item: dict) -> bool:
     """Kelimeye degil, YouTube'un kendi kategori ve konu etiketlerine bakar.
 
-    YouTube, savas haritali tarih videolarina da "strateji oyunu" etiketi koyabiliyor. Bu yuzden
-    "bilgi" etiketi de tasiyan video, oyun kategorisinde degilse oyun sayilmaz.
+    YouTube, savas haritali ya da animasyonlu tarih videolarina da oyun etiketi koyabiliyor. Bu
+    yuzden "bilgi" ya da "askeri" etiketi de tasiyan video, oyun kategorisinde degilse oyun sayilmaz.
     """
     if item.get("snippet", {}).get("categoryId") == GAMING_CATEGORY_ID:
         return True
     topics = [t.rsplit("/", 1)[-1] for t in item.get("topicDetails", {}).get("topicCategories", [])]
-    if KNOWLEDGE_TOPIC in topics:
+    if NON_GAMING_TOPICS.intersection(topics):
         return False
     return any(re.search(r"(?:^|[_-])games?(?:$|_)", t, re.IGNORECASE) for t in topics)
 
@@ -577,7 +578,7 @@ def evaluate_30d_longform_consistency(
 
     if med_views < MIN_MEDIAN_RECENT_VIEWS or second_best < MIN_SECOND_BEST_VIEWS:
         return None
-    if second_best < max_views * MIN_SECOND_TO_BEST_RATIO:
+    if second_best < min(max_views * MIN_SECOND_TO_BEST_RATIO, STRONG_SECOND_VIEWS):
         return None
 
     ratio_to_sub = med_views / max(subscribers, 1)
