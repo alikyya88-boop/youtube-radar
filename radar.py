@@ -97,6 +97,10 @@ DISCOVERY_MAX_CHECKS = 1200                  # Kota korumasi (kanal basina ~2 bi
 
 GAMING_CATEGORY_ID = "20"
 
+# Kanalin "Videolar" sekmesi. Tum yuklemeler listesi (UU...) Shorts videolarini ve canli yayin
+# kayitlarini da icerir; dikey canli yayin yapan Shorts kanallari bu yuzden listeye giriyordu.
+VIDEOS_TAB_PREFIX = "UULF"
+
 # Yuz kontrolu: YouTube'un her videodan otomatik aldigi 3 kareye bakilir. Ayni kisi, bakilan
 # videolarin yarisindan fazlasinda gorunuyorsa kanalin sunucusu sayilir ve kanal elenir.
 # Belgesellerdeki her videoda degisen fotograflar ve oyuncular bu yuzden kanali eletmez.
@@ -190,6 +194,13 @@ def extract_pattern(title: str) -> str:
         if len(t) > 2 and t not in STOPWORDS and not t.isdigit()
     ]
     return " ".join(tokens[:4]) if tokens else "faceless_format"
+
+
+def is_horizontal(item: dict) -> bool:
+    """Boyutu bilinmeyen video yatay sayilir. Boyut yalnizca istekte maxWidth varsa gelir."""
+    player = item.get("player", {})
+    width, height = player.get("embedWidth"), player.get("embedHeight")
+    return not (width and height) or float(width) > float(height)
 
 
 def is_gaming_video(item: dict) -> bool:
@@ -477,18 +488,23 @@ def evaluate_30d_longform_consistency(
     subscribers: int,
     cutoff_utc: dt.datetime,
 ) -> dict | None:
-    if not uploads_playlist_id:
+    if not uploads_playlist_id.startswith("UU"):
         return None
 
-    pl_data = yt_get_json(
-        "playlistItems",
-        {
-            "key": YOUTUBE_API_KEY,
-            "part": "contentDetails",
-            "playlistId": uploads_playlist_id,
-            "maxResults": 50,
-        },
-    )
+    try:
+        pl_data = yt_get_json(
+            "playlistItems",
+            {
+                "key": YOUTUBE_API_KEY,
+                "part": "contentDetails",
+                "playlistId": VIDEOS_TAB_PREFIX + uploads_playlist_id[2:],
+                "maxResults": 50,
+            },
+        )
+    except HTTPError as err:
+        if err.code == 404:  # "Videolar" sekmesi yok: yalnizca Shorts ya da canli yayin
+            return None
+        raise
     recent_ids = []
     upload_ids = []
     for item in pl_data.get("items", []):
@@ -516,13 +532,14 @@ def evaluate_30d_longform_consistency(
             "videos",
             {
                 "key": YOUTUBE_API_KEY,
-                "part": "snippet,statistics,contentDetails,topicDetails",
+                "part": "snippet,statistics,contentDetails,topicDetails,player",
+                "maxWidth": 1280,
                 "id": ",".join(chunk),
             },
         )
         for item in v_data.get("items", []):
             dur = parse_iso8601_duration(item.get("contentDetails", {}).get("duration", ""))
-            if not MIN_LONGFORM_SEC <= dur <= MAX_LONGFORM_SEC:
+            if not MIN_LONGFORM_SEC <= dur <= MAX_LONGFORM_SEC or not is_horizontal(item):
                 continue
             snippet = item.get("snippet", {})
             title = snippet.get("title", "")
@@ -892,9 +909,9 @@ def main() -> None:
             ),
         )
 
-    if warning and not rows and not pending:
+    if not rows and not pending:
         # Bos rapor, dunku iyi raporun uzerine yazilmasin
-        raise RuntimeError(warning)
+        raise RuntimeError(warning or "Hicbir kanal kosullara uymadi; YouTube yanitlarini kontrol et.")
 
     conn.commit()
     print(
