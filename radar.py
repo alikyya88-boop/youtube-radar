@@ -32,7 +32,7 @@ BLOCKLIST_PATH = "engellenen_kanallar.txt"  # Begenilmeyen, bir daha gosterilmey
 FACE_DECISIONS_PATH = "yuz_kararlari.txt"   # Karelerine bakilip yuzlu/yuzsuz denmis kanallar
 
 # Temel kriterler
-MAX_SUBSCRIBERS = 20_000
+MAX_SUBSCRIBERS = 100_000
 MIN_LONGFORM_SEC = 480  # 8 dakika
 MAX_LONGFORM_SEC = 3600  # 60 dakika, daha uzun videolar sayilmaz
 RECENT_DAYS = 30
@@ -743,7 +743,7 @@ def send_gmail_report(
         return
 
     lines = [
-        f"YouTube Radar (Tutarli Global Faceless - <=20K Sub, 8-60dk, 30g >=2 uzun) - {today}",
+        f"YouTube Radar (Tutarli Global Faceless - <={MAX_SUBSCRIBERS // 1000}K Sub, 8-60dk, 30g >=2 uzun) - {today}",
         "",
     ]
     if warning:
@@ -838,12 +838,16 @@ def main() -> None:
     ]
     # Takiptekiler sinira takilmaz, sinir yalnizca aramadan gelen yeni adaylar icindir
     tracked_cids = [cid for cid in small_cids if cid in tracked]
-    search_cids = [cid for cid in small_cids if cid not in tracked]
+    # Sinir asilirsa buyukler dussun: radarin asil amaci kucuk kanallari bulmak
+    search_cids = sorted(
+        (cid for cid in small_cids if cid not in tracked),
+        key=lambda cid: profiles[cid]["subscribers"],
+    )
     micro_cids = tracked_cids + search_cids[:DISCOVERY_MAX_CHECKS]
 
     print(
         f"Arama: {succeeded}/{len(searches)}, Aday kanal: {len(profiles)}, "
-        f"<=20K kontrol edilen: {len(micro_cids)} (takipteki: {len(tracked_cids)})"
+        f"<={MAX_SUBSCRIBERS // 1000}K kontrol edilen: {len(micro_cids)} (takipteki: {len(tracked_cids)})"
     )
 
     rows = []
