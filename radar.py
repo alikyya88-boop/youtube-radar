@@ -45,6 +45,15 @@ MIN_SECOND_TO_BEST_RATIO = 0.15     # 2. video, en iyi videonun en az %15'i kada
 STRONG_SECOND_VIEWS = 20_000        # 2. video bu kadar izlendiyse oran kurali uygulanmaz
 FRESH_VIDEO_DAYS = 2                # Bundan yeni video, medyan sinirina ulasana kadar sayilmaz
 
+# Para kazanma ihtimali: YouTube'un reklam geliri sartlari. Onayin kendisi disaridan gorunmez,
+# bu yuzden sonuc bir tahmindir. Sartlari gecmeyen kanal gosterilmez ama takipte kalir.
+# https://support.google.com/youtube/answer/72851
+EARNING_MIN_SUBSCRIBERS = 1_000
+EARNING_MIN_WATCH_HOURS = 4_000     # Son 12 ayda, Shorts haric
+EARNING_WINDOW_DAYS = 365
+ASSUMED_WATCH_SEC = 240             # Izlenme basina ortalama 4 dakika (varsayim)
+ASSUMED_WATCH_SHARE = 0.5           # Kisa videoda en fazla videonun yarisi
+
 # Daha once bulunan kanallar, aramada cikmasalar da her gun yeniden kontrol edilir
 TRACK_DAYS = 60                     # Bu kadar gundur kritere uymayan kanal takipten duser
 MAX_TRACKED = 1200                  # Kota korumasi (kanal basina ~2 birim, gunde 2 calistirmaya yeter)
@@ -153,10 +162,17 @@ def init_db(conn: sqlite3.Connection) -> None:
             consistency_score REAL NOT NULL,
             pattern TEXT NOT NULL,
             sample_title TEXT NOT NULL,
-            sample_url TEXT NOT NULL
+            sample_url TEXT NOT NULL,
+            likely_earning INTEGER NOT NULL DEFAULT 1
         )
         """
     )
+    # Eski veritabaninda sutun yok; o kayitlarin hepsi listeye girmis kanallardir
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(channel_snapshots)")}
+    if "likely_earning" not in columns:
+        conn.execute(
+            "ALTER TABLE channel_snapshots ADD COLUMN likely_earning INTEGER NOT NULL DEFAULT 1"
+        )
     conn.commit()
 
 
@@ -492,6 +508,38 @@ def fetch_channel_profiles(channel_ids: list[str]) -> dict[str, dict]:
     return profiles
 
 
+def watch_hours(items: list[dict]) -> float:
+    """Videolarin tahmini toplam izlenme saati."""
+    total_sec = 0.0
+    for item in items:
+        duration = parse_iso8601_duration(item.get("contentDetails", {}).get("duration", ""))
+        views = int(item.get("statistics", {}).get("viewCount", 0) or 0)
+        total_sec += views * min(ASSUMED_WATCH_SEC, duration * ASSUMED_WATCH_SHARE)
+    return total_sec / 3600
+
+
+def is_likely_earning(subscribers: int, recent_items: list[dict], older_ids: list[str]) -> bool:
+    """Kanal reklam geliri sartlarini buyuk olasilikla geciyor mu?
+
+    older_ids: son 30 gunden eski, son 12 ay icindeki videolar (en fazla 50). Yalnizca son 30
+    gunun videolari yetmezse sorulur, boylece cogu kanal icin fazladan kota harcanmaz.
+    """
+    if subscribers < EARNING_MIN_SUBSCRIBERS:
+        return False
+    hours = watch_hours(recent_items)
+    if hours < EARNING_MIN_WATCH_HOURS and older_ids:
+        data = yt_get_json(
+            "videos",
+            {
+                "key": YOUTUBE_API_KEY,
+                "part": "statistics,contentDetails",
+                "id": ",".join(older_ids),
+            },
+        )
+        hours += watch_hours(data.get("items", []))
+    return hours >= EARNING_MIN_WATCH_HOURS
+
+
 def evaluate_30d_longform_consistency(
     uploads_playlist_id: str,
     subscribers: int,
@@ -516,8 +564,10 @@ def evaluate_30d_longform_consistency(
         raise
     recent_ids = []
     upload_ids = []
+    older_ids = []
     fresh_ids = set()
     fresh_since = cutoff_utc + dt.timedelta(days=RECENT_DAYS - FRESH_VIDEO_DAYS)
+    year_ago = cutoff_utc + dt.timedelta(days=RECENT_DAYS - EARNING_WINDOW_DAYS)
     for item in pl_data.get("items", []):
         cd = item.get("contentDetails", {})
         vid = cd.get("videoId")
@@ -531,6 +581,8 @@ def evaluate_30d_longform_consistency(
         upload_ids.append(vid)
         if pub_dt >= cutoff_utc:
             recent_ids.append(vid)
+        elif pub_dt >= year_ago:
+            older_ids.append(vid)
         if pub_dt > fresh_since:
             fresh_ids.add(vid)
 
@@ -538,6 +590,7 @@ def evaluate_30d_longform_consistency(
         return None
 
     long_videos = []
+    recent_items = []
     gaming_count = 0
     for i in range(0, len(recent_ids), 50):
         chunk = recent_ids[i:i + 50]
@@ -550,6 +603,7 @@ def evaluate_30d_longform_consistency(
                 "id": ",".join(chunk),
             },
         )
+        recent_items += v_data.get("items", [])
         for item in v_data.get("items", []):
             dur = parse_iso8601_duration(item.get("contentDetails", {}).get("duration", ""))
             if not MIN_LONGFORM_SEC <= dur <= MAX_LONGFORM_SEC or not is_horizontal(item):
@@ -608,6 +662,7 @@ def evaluate_30d_longform_consistency(
         "pattern": extract_pattern(top_video["title"]),
         "sample_title": top_video["title"],
         "sample_url": top_video["url"],
+        "likely_earning": is_likely_earning(subscribers, recent_items, older_ids),
         # Yuz kontrolune once sayilan videolar, yetmezse kanalin diger videolari girer
         "face_video_ids": list(
             dict.fromkeys([v["video_id"] for v in long_videos] + upload_ids)
@@ -616,7 +671,8 @@ def evaluate_30d_longform_consistency(
 
 
 def tracked_channel_ids(conn: sqlite3.Connection, today: str) -> list[str]:
-    """Yakin zamanda listeye girmis kanallar. Sinir asilirsa son skoru en dusuk olanlar duser."""
+    """Yakin zamanda listeye girmis kanallar. Sinir asilirsa once para kazanma
+    sartlarini gecmeyenler, sonra son skoru en dusuk olanlar duser."""
     since = (dt.date.fromisoformat(today) - dt.timedelta(days=TRACK_DAYS)).isoformat()
     rows = conn.execute(
         """
@@ -624,7 +680,7 @@ def tracked_channel_ids(conn: sqlite3.Connection, today: str) -> list[str]:
         WHERE id IN (
             SELECT MAX(id) FROM channel_snapshots WHERE run_date >= ? GROUP BY channel_id
         )
-        ORDER BY consistency_score DESC, id DESC
+        ORDER BY likely_earning DESC, consistency_score DESC, id DESC
         LIMIT ?
         """,
         (since, MAX_TRACKED),
@@ -642,9 +698,14 @@ def previous_run_date(conn: sqlite3.Connection, today: str) -> str:
 def channel_history(
     conn: sqlite3.Connection, channel_id: str, subscribers: int, today: str
 ) -> dict:
-    """Kanali onceki gunlerin kayitlariyla karsilastirir (bugunku kayitlar sayilmaz)."""
+    """Kanali onceki gunlerin kayitlariyla karsilastirir (bugunku kayitlar sayilmaz).
+
+    Sartlari gecmedigi icin gosterilmeyen gunler "ilk gorulme" sayilmaz: kanal listeye ilk
+    girdigi gun yenidir.
+    """
     first_seen = conn.execute(
-        "SELECT MIN(run_date) FROM channel_snapshots WHERE channel_id = ? AND run_date < ?",
+        "SELECT MIN(run_date) FROM channel_snapshots "
+        "WHERE channel_id = ? AND run_date < ? AND likely_earning = 1",
         (channel_id, today),
     ).fetchone()[0]
     history = {
@@ -726,7 +787,9 @@ def write_scope_csv(scope_key: str, rows: list[dict]) -> str:
     return csv_path
 
 
-def write_latest_json(results: dict[str, list[dict]], pending: list[dict], today: str) -> str:
+def write_latest_json(
+    results: dict[str, list[dict]], pending: list[dict], not_earning: list[dict], today: str
+) -> str:
     os.makedirs(REPORTS_DIR, exist_ok=True)
     json_path = os.path.join(REPORTS_DIR, "latest.json")
     payload = {
@@ -738,6 +801,8 @@ def write_latest_json(results: dict[str, list[dict]], pending: list[dict], today
         "min_recent_long_videos": MIN_RECENT_LONG_VIDEOS,
         "scopes": results,
         "yuz_bekleyen": pending,
+        # Gosterilmez; uygulama, kullanicinin sakladigi kanallarin sayilarini buradan yeniler
+        "gelir_bekleyen": not_earning,
     }
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -865,6 +930,7 @@ def main() -> None:
 
     rows = []
     pending = []
+    not_earning = []
     face_dropped = 0
     failed_in_a_row = 0
     warning = ""
@@ -895,8 +961,10 @@ def main() -> None:
             continue
 
         face_video_ids = metrics.pop("face_video_ids")
+        likely_earning = metrics.pop("likely_earning")
         decided = cid in decisions
-        if not decided and face_checker.shows_host(
+        # Gosterilmeyecek kanalin yuzune, sartlari gecene kadar bakilmaz
+        if likely_earning and not decided and face_checker.shows_host(
             face_video_ids, metrics["recent_30d_long_count"]
         ):
             face_dropped += 1
@@ -910,7 +978,9 @@ def main() -> None:
             **metrics,
             **channel_history(conn, cid, prof["subscribers"], today),
         }
-        if decided:
+        if not likely_earning:
+            not_earning.append(row)
+        elif decided:
             # Karari son calismada ya da sonrasinda verilen kanal e-postada ilk kez bugun gorunur
             if last_run and decisions[cid][1] >= last_run:
                 row["is_new"] = True
@@ -923,14 +993,16 @@ def main() -> None:
             INSERT INTO channel_snapshots (
                 run_date, scope_key, channel_id, channel_title, subscribers,
                 recent_30d_long_count, median_30d_views, second_best_30d_views,
-                max_30d_views, consistency_score, pattern, sample_title, sample_url
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                max_30d_views, consistency_score, pattern, sample_title, sample_url,
+                likely_earning
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 today, DISCOVERY_SCOPE, cid, row["channel_title"], row["subscribers"],
                 row["recent_30d_long_count"], row["median_30d_views"],
                 row["second_best_30d_views"], row["max_30d_views"],
                 row["consistency_score"], row["pattern"], row["sample_title"], row["sample_url"],
+                int(likely_earning),
             ),
         )
 
@@ -941,14 +1013,16 @@ def main() -> None:
     conn.commit()
     print(
         f"Listeye giren: {len(rows)}, yuz kontrolu bekleyen: {len(pending)}, "
-        f"yuzu gorundugu icin elenen: {face_dropped}"
+        f"yuzu gorundugu icin elenen: {face_dropped}, "
+        f"para kazanma sartlarini gecmeyen: {len(not_earning)}"
     )
     rows.sort(key=rank_key, reverse=True)
     pending.sort(key=rank_key, reverse=True)
+    not_earning.sort(key=rank_key, reverse=True)
     results = {DISCOVERY_SCOPE: rows}
     csv_paths = [write_scope_csv(DISCOVERY_SCOPE, rows)]
 
-    write_latest_json(results, pending, today)
+    write_latest_json(results, pending, not_earning, today)
     conn.close()
 
     send_gmail_report(results, len(pending), csv_paths, today, warning)
