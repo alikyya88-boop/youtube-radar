@@ -32,7 +32,7 @@ BLOCKLIST_PATH = "engellenen_kanallar.txt"  # Begenilmeyen, bir daha gosterilmey
 FACE_DECISIONS_PATH = "yuz_kararlari.txt"   # Karelerine bakilip yuzlu/yuzsuz denmis kanallar
 
 # Temel kriterler
-MAX_SUBSCRIBERS = 20_000
+MAX_SUBSCRIBERS = 50_000
 MIN_LONGFORM_SEC = 480  # 8 dakika
 MAX_LONGFORM_SEC = 3600  # 60 dakika, daha uzun videolar sayilmaz
 RECENT_DAYS = 30
@@ -902,10 +902,14 @@ def main() -> None:
 
     searches = discovery_searches(now)
     candidate_cids, succeeded = run_searches(searches)
-    if not succeeded:
-        raise RuntimeError("Hicbir arama yapilamadi; API anahtarini ve gunluk siniri kontrol et.")
-
     tracked = set(tracked_channel_ids(conn, today))
+    warning = ""
+    if not succeeded:
+        # Gunluk arama siniri dolmussa bilinen kanallar yine de guncellenir
+        if not tracked:
+            raise RuntimeError("Hicbir arama yapilamadi; API anahtarini ve gunluk siniri kontrol et.")
+        warning = "YouTube arama siniri doldu, bugun yeni kanal aranmadi; bilinen kanallar guncellendi."
+        print(f"UYARI: {warning}")
     # Engel ve "yuzlu" karari hem aramadan gelenlere hem takiptekilere uygulanir
     profiles = fetch_channel_profiles(
         [cid for cid in candidate_cids + sorted(tracked) if cid not in hidden_ids]
@@ -933,7 +937,6 @@ def main() -> None:
     not_earning = []
     face_dropped = 0
     failed_in_a_row = 0
-    warning = ""
     for position, cid in enumerate(micro_cids):
         prof = profiles[cid]
         try:
