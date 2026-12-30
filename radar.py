@@ -56,7 +56,7 @@ ASSUMED_WATCH_SHARE = 0.5           # Kisa videoda en fazla videonun yarisi
 
 # Daha once bulunan kanallar, aramada cikmasalar da her gun yeniden kontrol edilir
 TRACK_DAYS = 60                     # Bu kadar gundur kritere uymayan kanal takipten duser
-MAX_TRACKED = 1200                  # Kota korumasi (kanal basina ~2 birim, gunde 2 calistirmaya yeter)
+MAX_TRACKED = 1800                  # Kota korumasi (kanal basina 2-3 birim, gunluk 10.000 birimin altinda kalir)
 
 # "Hizli buyuyor" isareti: abone artisi, radar.db'deki eski kayitlarla karsilastirilir
 GROWTH_WINDOW_DAYS = 14             # En fazla bu kadar eski kayda bakilir
@@ -670,9 +670,12 @@ def evaluate_30d_longform_consistency(
     }
 
 
-def tracked_channel_ids(conn: sqlite3.Connection, today: str) -> list[str]:
+def tracked_channel_ids(conn: sqlite3.Connection, today: str, hidden_ids: set[str]) -> list[str]:
     """Yakin zamanda listeye girmis kanallar. Sinir asilirsa once para kazanma
-    sartlarini gecmeyenler, sonra son skoru en dusuk olanlar duser."""
+    sartlarini gecmeyenler, sonra son skoru en dusuk olanlar duser.
+
+    hidden_ids: engellenen ve yuzlu kanallar. Hic gosterilmeyecekleri icin takip sinirinda yer tutmazlar.
+    """
     since = (dt.date.fromisoformat(today) - dt.timedelta(days=TRACK_DAYS)).isoformat()
     rows = conn.execute(
         """
@@ -681,11 +684,30 @@ def tracked_channel_ids(conn: sqlite3.Connection, today: str) -> list[str]:
             SELECT MAX(id) FROM channel_snapshots WHERE run_date >= ? GROUP BY channel_id
         )
         ORDER BY likely_earning DESC, consistency_score DESC, id DESC
-        LIMIT ?
         """,
-        (since, MAX_TRACKED),
+        (since,),
     ).fetchall()
-    return [row[0] for row in rows]
+    return [row[0] for row in rows if row[0] not in hidden_ids][:MAX_TRACKED]
+
+
+def prune_snapshots(conn: sqlite3.Connection, today: str) -> None:
+    """Veritabani her gun buyuyup GitHub'in 100 MB dosya sinirina dayanmasin.
+
+    Gunluk kayitlar yalnizca buyume hesabi icin gerekir. Daha eskilerden her kanalin listeye
+    ilk girdigi kayit ("ilk gorulme") ve son kaydi (takip) kalir.
+    """
+    oldest = (dt.date.fromisoformat(today) - dt.timedelta(days=GROWTH_WINDOW_DAYS)).isoformat()
+    conn.execute(
+        """
+        DELETE FROM channel_snapshots
+        WHERE run_date < ?
+          AND id NOT IN (SELECT MAX(id) FROM channel_snapshots GROUP BY channel_id)
+          AND id NOT IN (
+              SELECT MIN(id) FROM channel_snapshots WHERE likely_earning = 1 GROUP BY channel_id
+          )
+        """,
+        (oldest,),
+    )
 
 
 def previous_run_date(conn: sqlite3.Connection, today: str) -> str:
@@ -902,7 +924,7 @@ def main() -> None:
 
     searches = discovery_searches(now)
     candidate_cids, succeeded = run_searches(searches)
-    tracked = set(tracked_channel_ids(conn, today))
+    tracked = set(tracked_channel_ids(conn, today, hidden_ids))
     warning = ""
     if not succeeded:
         # Gunluk arama siniri dolmussa bilinen kanallar yine de guncellenir
@@ -1013,7 +1035,9 @@ def main() -> None:
         # Bos rapor, dunku iyi raporun uzerine yazilmasin
         raise RuntimeError(warning or "Hicbir kanal kosullara uymadi; YouTube yanitlarini kontrol et.")
 
+    prune_snapshots(conn, today)
     conn.commit()
+    conn.execute("VACUUM")  # Silinen kayitlarin yerini dosyadan da bosaltir
     print(
         f"Listeye giren: {len(rows)}, yuz kontrolu bekleyen: {len(pending)}, "
         f"yuzu gorundugu icin elenen: {face_dropped}, "
