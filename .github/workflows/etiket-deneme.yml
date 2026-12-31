@@ -1,0 +1,16 @@
+name: Etiket denemesi
+on:
+  push:
+    branches: ["claude/project-thread-fd7ffg"]
+    paths: ["deneme/**"]
+permissions:
+  contents: read
+jobs:
+  dene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - env:
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+        run: python3 deneme/api.py
