@@ -6,9 +6,10 @@ from urllib.request import Request, urlopen
 TOKEN = os.environ.get("APIFY_TOKEN", "").strip()
 if not TOKEN:
     sys.exit("APIFY_TOKEN yok")
-LABELLED = ["BpNg6wv73OA", "EYwRVJGUoIk", "q-7YaZmsTNE", "kOOeh97gWu0", "fIO2f8k2GWE"]
-UNLABELLED = ["jNQXAC9IVRw", "dQw4w9WgXcQ", "9bZkp7q19f0", "kJQP7kiw5Fk"]
-RADAR = ["HnwIcy27flQ", "RAm7MuXbkf4", "oi4a22-12hY", "BcUiCWUMCQA", "ysk4xrBTCJI", "l5mluFbL4HQ",
+LABELLED = ["BpNg6wv73OA"]
+UNLABELLED = ["dQw4w9WgXcQ"]
+RADAR = []
+_ = ["HnwIcy27flQ", "RAm7MuXbkf4", "oi4a22-12hY", "BcUiCWUMCQA", "ysk4xrBTCJI", "l5mluFbL4HQ",
          "DaLF9PBLNOQ", "mGwjlNl-KcE", "wdVrU0Buz8E", "L9jto_k2Hu4", "Cd7JOS6U8Tg", "C352SaJwBiM"]
 ids = LABELLED + UNLABELLED + RADAR
 
@@ -36,6 +37,7 @@ print("Durum:", run["status"], run.get("statusMessage"), "sure:", round(time.tim
 print("Ucret:", run.get("usageTotalUsd"), run.get("chargedEventCounts"))
 items = call(f"datasets/{run['defaultDatasetId']}/items")
 print("Kayit:", len(items), json.dumps(items[:2], ensure_ascii=False)[:1500])
+print("HATALAR:", json.dumps(call(f"key-value-stores/{run['defaultKeyValueStoreId']}/records/ERRORS"), ensure_ascii=False)[:3000])
 log = urlopen(Request(f"https://api.apify.com/v2/actor-runs/{run['id']}/log", headers={"Authorization": f"Bearer {TOKEN}"}), timeout=60).read().decode()
 print("ARAC GUNLUGU:\n" + log[-5000:])
 found = {i.get("id"): i for i in items}
