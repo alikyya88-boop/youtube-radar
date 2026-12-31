@@ -1,0 +1,16 @@
+name: Etiket denemesi
+on:
+  push:
+    branches: ["claude/project-thread-fd7ffg"]
+    paths: ["deneme/**"]
+permissions:
+  contents: read
+jobs:
+  dene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - env:
+          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+        run: python3 deneme/etiket_deneme.py
