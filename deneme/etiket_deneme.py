@@ -35,6 +35,9 @@ while run["status"] in ("READY", "RUNNING") and time.time() - start < 700:
 print("Durum:", run["status"], run.get("statusMessage"), "sure:", round(time.time() - start), "sn")
 print("Ucret:", run.get("usageTotalUsd"), run.get("chargedEventCounts"))
 items = call(f"datasets/{run['defaultDatasetId']}/items")
+print("Kayit:", len(items), json.dumps(items[:2], ensure_ascii=False)[:1500])
+log = urlopen(Request(f"https://api.apify.com/v2/actor-runs/{run['id']}/log", headers={"Authorization": f"Bearer {TOKEN}"}), timeout=60).read().decode()
+print("ARAC GUNLUGU:\n" + log[-5000:])
 found = {i.get("id"): i for i in items}
 for v in ids:
     i = found.get(v)
